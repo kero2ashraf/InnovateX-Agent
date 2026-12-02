@@ -666,6 +666,11 @@ html, body, [class*="css"], .stMarkdown, .stChatInput textarea {font-family:'Int
 .fcard:hover {transform: translateY(-4px); border-color:@ACC@; box-shadow:0 14px 30px @ACC@40;}
 .favatar {flex:0 0 88px; width:88px; height:88px; border-radius:50%; object-fit:cover; border:3px solid @ACC@;
   box-shadow:0 6px 18px @ACC@50;}
+.teamgrid {grid-template-columns: repeat(auto-fit,minmax(220px,1fr));}
+.tcard {flex-direction:column; align-items:center; text-align:center; padding:1.6rem 1.2rem;}
+.tcard h4 {margin:.9rem 0 .35rem; font-size:1.1rem;}
+.tcard p {margin:.6rem 0 0; font-size:.86rem; opacity:.85;}
+.favatar.big {flex:0 0 130px; width:130px; height:130px; font-size:2.4rem;}
 .favatar.ph {display:flex; align-items:center; justify-content:center; font-weight:800; font-size:1.7rem; color:#fff;
   background: linear-gradient(135deg,@ACC@,@G3@);}
 .fbody {min-width:0;}
@@ -673,6 +678,7 @@ html, body, [class*="css"], .stMarkdown, .stChatInput textarea {font-family:'Int
 .frole {font-size:.78rem; font-weight:700; opacity:.9; display:inline-block; padding:.08rem .6rem; border-radius:999px;
   background:@ACC@22; border:1px solid @ACC@66; margin:.15rem 0 .45rem;}
 .fbody p {margin:0; font-size:.88rem; opacity:.85; line-height:1.5; direction:ltr; text-align:start;}
+.fintro {font-size:1rem; line-height:1.7; opacity:.88; margin:-.2rem 0 1.1rem;}
 .fnote {font-size:.8rem; opacity:.65; margin:-.4rem 0 1rem;}
 @media (max-width: 640px) {.fcard {flex-direction:column; align-items:center; text-align:center;} .fbody p {text-align:center;}}
 .pf-tag {font-size:.72rem; font-weight:700; padding:.1rem .55rem; border-radius:999px; background:@ACC@22;
@@ -777,16 +783,30 @@ FOUNDER_PHOTOS_B64 = {
 }
 FOUNDERS = [
     {"id": "kirollos", "name": "Kirollos Ashraf Fakhry",
-     "role": {"en": "Founder & CEO, InnovateX Solution", "ar": "المؤسس والرئيس التنفيذي، InnovateX Solution"},
-     "bio": "Founder of InnovateX Solution. Master's student and researcher in agentic AI."},
+     "role": {"en": "Founder and CEO", "ar": "المؤسس والرئيس التنفيذي"},
+     "bio": "AI Engineer, Agentic AI Developer and AI Researcher.",
+     "team_bio": "AI Engineer, Agentic AI Developer and AI Researcher. Runs the company with Salah, executing and planning, and works hands-on."},
     {"id": "salah", "name": "Salah El-Din Mohamed",
-     "role": {"en": "Founder", "ar": "مؤسس"},
-     "bio": "Specialist in mobile applications with AI."},
-    # {"id": "third", "name": "Full Name", "role": {"en": "Title", "ar": "المسمى"}, "bio": "One short sentence."},
+     "role": {"en": "Founder and COO", "ar": "المؤسس ورئيس العمليات"},
+     "bio": "Responsible for mobile applications and backend.",
+     "team_bio": "Responsible for mobile applications and backend. Runs the company with Kirollos, executing and planning, and works hands-on."},
+    # TODO: add Andrew's surname and photo (founder_photos/andrew.jpg).
+    {"id": "andrew", "name": "Eng Andrew",
+     "role": {"en": "Senior Full Stack and CTO", "ar": "CTO و Senior Full Stack"},
+     "bio": "Owns the full stack: frontend, backend and database integration.",
+     "team_bio": "Owns the full stack: frontend, backend and database integration. Works hands-on."},
+    # {"id": "fourth", "name": "Full Name", "role": {"en": "Title", "ar": "المسمى"}, "bio": "One short sentence."},
 ]
 FOUNDERS_TEXT = {
-    "en": {"title": "Who we are", "sub": "The team behind InnovateX Solution."},
-    "ar": {"title": "من نحن", "sub": "الفريق وراء InnovateX Solution."},
+    "en": {"title": "Who we are",
+           "sub": "We are a group of developers who save companies a great deal of effort and money. "
+                  "We work through dedicated teams to deliver what companies need: applications, websites, "
+                  "and management and protection systems, with artificial intelligence built into them.",
+           "team_title": "Our Team", "team_sub": "The people behind InnovateX Solution.", "see": "Meet the team"},
+    "ar": {"title": "من نحن",
+           "sub": "نحن مجموعة من المطورين نوفّر على الشركات الكثير من الجهد والمال. نعمل من خلال فرق متخصصة "
+                  "لإنجاز مهام الشركات: تطبيقات ومواقع وأنظمة إدارة وحماية، مع دمج تقنيات الذكاء الاصطناعي فيها.",
+           "team_title": "فريقنا", "team_sub": "الفريق وراء InnovateX Solution.", "see": "تعرّف على الفريق"},
 }
 
 
@@ -812,13 +832,32 @@ def founders_html(lang: str) -> str:
         if uri:
             av = f'<img class="favatar" src="{uri}" alt="{_h.escape(f["name"])}">'
         else:
-            ini = "".join(w[0] for w in f["name"].split()[:2]).upper()
+            ini = "".join(w[0] for w in f["name"].replace("Eng ", "").split()[:2]).upper()
             av = f'<div class="favatar ph">{_h.escape(ini)}</div>'
         cards.append(f'<div class="fcard">{av}<div class="fbody"><h4>{_h.escape(f["name"])}</h4>'
                      f'<span class="frole">{_h.escape(f["role"][lang])}</span>'
-                     f'<p>{_h.escape(f["bio"])}</p></div></div>')
-    return (f'<div id="about" class="sec-title">{tx["title"]}</div><div class="fnote">{tx["sub"]}</div>'
+                     + (f'<p>{_h.escape(f["bio"])}</p>' if f.get("bio") else '') + '</div></div>')
+    return (f'<div id="about" class="sec-title">{tx["title"]}</div><div class="fintro">{tx["sub"]}</div>'
             f'<div class="founders">{"".join(cards)}</div>')
+
+
+def team_html(lang: str) -> str:
+    """Our Team page: one larger card per person in FOUNDERS (same data and photos as Home)."""
+    import html as _h
+    tx = FOUNDERS_TEXT[lang]
+    cards = []
+    for f in FOUNDERS:
+        uri = _founder_photo_uri(f["id"])
+        if uri:
+            av = f'<img class="favatar big" src="{uri}" alt="{_h.escape(f["name"])}">'
+        else:
+            ini = "".join(w[0] for w in f["name"].replace("Eng ", "").split()[:2]).upper()
+            av = f'<div class="favatar big ph">{_h.escape(ini)}</div>'
+        cards.append(f'<div class="fcard tcard">{av}<h4>{_h.escape(f["name"])}</h4>'
+                     f'<span class="frole">{_h.escape(f["role"][lang])}</span>'
+                     + (f'<p>{_h.escape(f.get("team_bio") or f.get("bio",""))}</p>' if (f.get("team_bio") or f.get("bio")) else '') + '</div>')
+    return (f'<div id="team" class="sec-title">{tx["team_title"]}</div><div class="fnote">{tx["team_sub"]}</div>'
+            f'<div class="founders teamgrid">{"".join(cards)}</div>')
 
 
 # ======================================================================
@@ -1257,8 +1296,8 @@ with st.sidebar:
     st.markdown("📱 " + " | ".join(PHONES))
     st.link_button(t["cta_wa"], WHATSAPP_LINK)
 # ---------- Top menu = separate pages ----------
-PAGES = {"en": [("home", "🏠 Home"), ("portfolio", "💼 Portfolio"), ("guide", "🧭 Guide"), ("contact", "📞 Contact")],
-         "ar": [("home", "🏠 الرئيسية"), ("portfolio", "💼 أعمالنا"), ("guide", "🧭 الدليل"), ("contact", "📞 تواصل")]}
+PAGES = {"en": [("home", "🏠 Home"), ("team", "👥 Team"), ("portfolio", "💼 Portfolio"), ("guide", "🧭 Guide"), ("contact", "📞 Contact")],
+         "ar": [("home", "🏠 الرئيسية"), ("team", "👥 فريقنا"), ("portfolio", "💼 أعمالنا"), ("guide", "🧭 الدليل"), ("contact", "📞 تواصل")]}
 _valid = [p for p, _ in PAGES["en"]]
 if "page" not in st.session_state:
     qp = st.query_params.get("page", "home")
@@ -1295,6 +1334,9 @@ if page == "home":
     )
     st.markdown(f'<div id="services" class="sec-title">{t["services"]}</div><div class="grid">{cards}</div>',
                 unsafe_allow_html=True)
+
+elif page == "team":
+    st.markdown(team_html(lang), unsafe_allow_html=True)
 
 elif page == "portfolio":
     render_portfolio(lang)
