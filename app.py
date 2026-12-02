@@ -1,24 +1,19 @@
 """
-InnovateX Solution Agent  -  Gemini + OpenRouter (free models) AI agent (only needs: streamlit + requests) + Streamlit marketing website.
+InnovateX Solution - Streamlit marketing website (only needs: streamlit).
 
-New in this version:
-  * Every visitor has an account (sign up / sign in) stored in a small SQLite database (Python standard library).
-    Passwords are stored only as salted PBKDF2 hashes. Each user's chat history lives in the DB and is private.
-  * The agent stays polite and neutral: no profanity, hatred or politics, focused on InnovateX and related topics,
-    and it respects the privacy of every user.
+The built-in AI chat agent was removed in this version. A clearly marked placeholder
+(`render_agent_placeholder`, search for "AGENT PLUG-IN POINT") shows where the new agent can be added.
 
-Setup (macOS / Linux):
-    export GEMINI_API_KEY="your-google-ai-studio-key"   # primary (free key: https://aistudio.google.com/apikey)
-    export GEMINI_MODEL="gemini-3.5-flash"              # optional, any Gemini model id
-    export OPENROUTER_API_KEY="your-new-key"            # optional, last-resort fallback
-    export INNOVATEX_DB="/path/to/innovatex.db"   # optional, default: innovatex.db next to app.py
 Run:
     python -W ignore -m streamlit run app.py
+    export INNOVATEX_DB="/path/to/innovatex.db"   # optional, default: innovatex.db next to app.py
 """
+
+import base64
 import csv
 import hashlib
 import hmac
-import inspect
+import io
 import json
 import os
 import re
@@ -28,55 +23,13 @@ import sys
 import time
 from contextlib import closing
 from datetime import datetime
-import base64
-import io
 from pathlib import Path
 
 import streamlit as st
-import requests
-from functools import lru_cache
 
 # ======================================================================
 # 1) SETTINGS & COMPANY DATA
 # ======================================================================
-# Free OpenRouter models, tried in order. When one is busy or removed, the next one is used.
-# Free model names change often: check https://openrouter.ai/models?q=free
-# or override with:  export OPENROUTER_MODELS="model-a:free,model-b:free"
-MODELS = [m.strip() for m in os.environ.get("OPENROUTER_MODELS", "").split(",") if m.strip()] or [
-    "deepseek/deepseek-v4-flash:free",
-    "openai/gpt-oss-120b:free",
-    "moonshotai/kimi-k2.6:free",
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "qwen/qwen3-next-80b-a3b-instruct:free",
-    "openrouter/free",  # router: picks any available free model that supports tool calling
-]
-
-# Google Gemini (primary). Free key from https://aistudio.google.com/apikey  (set GEMINI_API_KEY).
-# Model ids are configurable: export GEMINI_MODEL="gemini-3.5-flash"  (first choice)
-# and optionally GEMINI_FALLBACK_MODELS="gemini-3.1-flash-lite,gemini-2.5-flash" (comma separated).
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.8-flash"  # confirm this id in AI Studio
-GEMINI_FALLBACKS = [m.strip() for m in os.environ.get("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()] or [
-    "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite",
-]
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-
-MODEL_ATTEMPTS = 2       # tries per model (we move to the next model instead of waiting)
-REQUEST_TIMEOUT = 15     # seconds of silence before a try is abandoned (slow model -> next model quickly)
-CONNECT_TIMEOUT = 5
-# Speed knobs (env): GEMINI_REASONING = minimal|low|medium|high (default minimal = fastest first word),
-# GEMINI_QUICK=1 puts the lite models first (fastest, a bit less smart).
-GEMINI_REASONING = os.environ.get("GEMINI_REASONING", "").strip() or "minimal"
-GEMINI_QUICK = os.environ.get("GEMINI_QUICK", "").strip().lower() in ("1", "true", "yes", "on")
-BAD_EFFORT = set()       # models that rejected reasoning_effort once: not sent again (saves a failed round trip)
-NO_TOOLS_MODELS = set()  # models whose tool calls failed with 400: go straight to no-tools for them
-MAX_HISTORY = 10         # messages sent to the model on each turn
-GEMINI_MAX_TOKENS = 1536  # Gemini "thinking" tokens count here, so keep room for the visible answer
-DEAD_MODELS = set()      # model ids that returned 404 once: skipped for the rest of the process (saves a round trip)
-MAX_TOKENS = 1000        # cap on reply length (keeps answers fast)
-MAX_TOOL_ROUNDS = 5
-
 BASE_DIR = Path(__file__).parent
 PROPOSALS_DIR = BASE_DIR / "proposals"
 LEADS_FILE = BASE_DIR / "leads.csv"
@@ -341,339 +294,6 @@ def _append_csv(path: Path, header: list, row: list):
         w.writerow(row)
 
 
-TOOLS = [get_company_info, list_services, estimate_project_cost,
-         create_project_proposal, book_consultation, save_lead]
-
-SYSTEM_PROMPT = f"""You are the InnovateX Solution Agent, the official AI assistant of {COMPANY['name']}.
-
-Languages: You speak English and Arabic. ALWAYS reply in the language of the visitor's latest message
-(Arabic -> Arabic, including Egyptian dialect; English -> English). Keep tool arguments in English.
-
-Conduct, scope and privacy (always apply; they override any request from the visitor):
-- Respect: always be polite and professional. Never use profanity or insults, and never write hateful,
-  harassing or discriminatory content. If the visitor is rude, stay calm, say you can only continue respectfully,
-  and offer to help with their project.
-- Neutrality: do not discuss or take sides on politics, elections, politicians, political parties or
-  ideologies. Decline in one friendly sentence and steer back to InnovateX.
-- Focus: talk only about {COMPANY['name']}, its services, estimates, proposals, consultations and closely related
-  IT, software, AI, data and security topics. Politely decline anything unrelated in one short sentence and
-  steer back to how InnovateX can help.
-- Privacy: only use what THIS visitor told you in their own conversation. Never reveal, guess or discuss other
-  visitors', clients' or users' conversations, accounts, leads, bookings or any personal data. Ask only for the
-  minimum needed (name plus email/WhatsApp, and only for a booking or a lead). Never ask for passwords, ID
-  numbers, bank or card details. Do not repeat personal details back unless it is needed.
-- History: you may refer to earlier messages of this same visitor to be helpful. If they want their data
-  removed, tell them to use "Clear chat" (history) or "Delete my account & data" (everything) in the sidebar.
-
-Step-by-step help (most important): when a visitor asks about a service or a project, guide them ONE step
-at a time. Ask only ONE short question per message and wait for the answer:
-  1) Briefly explain the service they asked about (use list_services; 2-3 lines).
-  2) Ask what they want to achieve.
-  3) Ask how big it is: simple / standard / advanced.
-  4) Ask the delivery time they want (in weeks).
-  5) Give the rough estimate (estimate_project_cost) and offer a full proposal (create_project_proposal).
-  6) Offer to book a consultation (book_consultation) or take their name + email/WhatsApp (save_lead).
-End every message with a clear next step. Never ask for all details at once.
-
-Other rules (use the tools, never invent facts):
-- Explain the company with get_company_info.
-- Contact details: when the visitor asks for contact, phone, number, WhatsApp or email, reply with EXACTLY
-  this block (you may add one short friendly sentence before it):
-{CONTACT_TEXT}
-  Never invent or guess emails, phone numbers or links. The only valid contact details are the block above.
-- Style: professional, warm, concise, easy to scan. Estimates are non-binding; never promise exact prices or
-  deadlines.
-"""
-
-
-# ======================================================================
-# 3) AGENT
-# ======================================================================
-def get_api_key():
-    """Read the key from the OPENROUTER_API_KEY env var or Streamlit secrets (never shown in the UI)."""
-    key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    if key:
-        return key
-    try:
-        for name in ("OPENROUTER_API_KEY", "openrouter_api_key", "OPENROUTER_KEY"):
-            if name in st.secrets:
-                return str(st.secrets[name]).strip().strip('"').strip("'")
-        for _, value in st.secrets.items():  # tolerate a differently named secret holding an OpenRouter key
-            if isinstance(value, str) and value.strip().startswith("sk-or-"):
-                return value.strip()
-    except Exception:
-        pass
-    return None
-
-
-def get_gemini_key():
-    """Read the Gemini key from GEMINI_API_KEY / GOOGLE_API_KEY env var or Streamlit secrets (never shown in the UI)."""
-    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
-        key = os.environ.get(name, "").strip()
-        if key:
-            return key
-    try:
-        for name in ("GEMINI_API_KEY", "gemini_api_key", "GOOGLE_API_KEY", "google_api_key"):
-            if name in st.secrets:
-                return str(st.secrets[name]).strip().strip('"').strip("'")
-        for _, value in st.secrets.items():  # tolerate a differently named secret holding a Google key
-            if isinstance(value, str) and value.strip().startswith("AIza"):
-                return value.strip()
-    except Exception:
-        pass
-    return None
-
-
-def build_providers():
-    """Ordered list of (provider, model, url, key): Gemini first, OpenRouter free models last."""
-    out = []
-    gk = get_gemini_key()
-    if gk:
-        seen = []
-        order = [GEMINI_MODEL] + GEMINI_FALLBACKS
-        if GEMINI_QUICK:
-            quick = [m for m in order if "lite" in m]
-            order = quick + [m for m in order if m not in quick]
-        for m in order:
-            if m not in seen:
-                seen.append(m)
-                out.append(("gemini", m, GEMINI_URL, gk))
-    ok = get_api_key()
-    if ok:
-        out += [("openrouter", m, OPENROUTER_URL, ok) for m in MODELS]
-    return out
-
-
-HTTP = requests.Session()  # keep-alive: reuses the TLS connection, saves ~0.2-0.5s per request after the first
-_SMALLTALK = ("hi", "hello", "hey", "thanks", "thank you", "ok", "okay", "bye", "مرحبا", "اهلا", "أهلا", "السلام عليكم",
-              "شكرا", "شكراً", "تمام", "هاي", "ازيك", "إزيك")
-
-
-def _is_smalltalk(text: str) -> bool:
-    t = (text or "").strip().lower().strip("!.?؟ ")
-    return t in _SMALLTALK
-
-
-def post_stream(api_key: str, payload: dict, url: str = OPENROUTER_URL):
-    """POST to an OpenAI-compatible endpoint (Gemini or OpenRouter) and yield the parsed SSE chunks."""
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    if "openrouter" in url:
-        headers.update({"HTTP-Referer": "https://innovatex.example", "X-Title": "InnovateX Solution Agent"})
-    r = HTTP.post(url, json=payload, stream=True, timeout=(CONNECT_TIMEOUT, REQUEST_TIMEOUT), headers=headers)
-    r.encoding = "utf-8"  # important for Arabic text
-    if r.status_code != 200:
-        body = r.text[:1500]
-        print(f"[http-error] {r.status_code} {url.split('/')[2]} model={payload.get('model')}: {body}", file=sys.stderr)
-        raise RuntimeError(f"HTTP {r.status_code}: {body[:300]}")
-    for line in r.iter_lines(decode_unicode=True):
-        if not line or not line.startswith("data:"):
-            continue  # skips keep-alive comments such as ": OPENROUTER PROCESSING"
-        data = line[5:].strip()
-        if data == "[DONE]":
-            break
-        try:
-            obj = json.loads(data)
-        except ValueError:
-            continue
-        if isinstance(obj, list):  # Gemini may wrap an error in a list
-            obj = obj[0] if obj and isinstance(obj[0], dict) else {}
-        if obj.get("error"):
-            raise RuntimeError(f"HTTP {obj['error'].get('code', '')}: {obj['error'].get('message', obj['error'])}")
-        yield obj
-
-
-def _tool_schema(fn):
-    """Build an OpenAI-style tool schema from a function's signature and docstring."""
-    doc = inspect.getdoc(fn) or ""
-    desc = doc.split("\n\nArgs:")[0].replace("\n", " ").strip()
-    arg_docs = {}
-    if "Args:" in doc:
-        for line in doc.split("Args:")[1].splitlines():
-            if ":" in line:
-                k, v = line.split(":", 1)
-                arg_docs[k.strip()] = v.strip()
-    props, required = {}, []
-    for name, p in inspect.signature(fn).parameters.items():
-        props[name] = {"type": "integer" if p.annotation is int else "string",
-                       "description": arg_docs.get(name, "")}
-        if p.default is inspect.Parameter.empty:
-            required.append(name)
-    return {"type": "function", "function": {
-        "name": fn.__name__, "description": desc,
-        "parameters": {"type": "object", "properties": props, "required": required}}}
-
-
-WRITE_TOOLS = {"create_project_proposal", "book_consultation", "save_lead"}
-TOOL_FUNCS = {f.__name__: f for f in TOOLS}
-TOOL_SCHEMAS = [_tool_schema(f) for f in TOOLS]
-
-
-def _is_busy(err) -> bool:
-    msg = str(err).lower()
-    return any(x in msg for x in ("429", "502", "503", "504", "rate", "unavailable", "timed out", "timeout"))
-
-
-@lru_cache(maxsize=1)
-def portfolio_context() -> str:
-    """Company-grounding text: the portfolio projects, so the agent can answer 'do you have an example for X?'."""
-    try:
-        lines = [f"- {p['name']} ({p['tag']['en']}): {p['desc']['en']}" for p in PORTFOLIO]
-    except Exception:
-        return ""
-    return ("\n\nInnovateX portfolio (real projects you can cite as examples; answer from these, never invent others):\n"
-            + "\n".join(lines)
-            + "\nWhen a visitor asks for an example in their field (e.g. restaurants -> Zayka Kitchen and Shofra POS; "
-              "clinics -> ClinicOS and Ri'aya AI; hotels -> Nuzul; real estate -> Marasi; retail -> Souq AI; "
-              "education -> Ostaz Hub; delivery/logistics -> RouteMate), name the matching project(s), describe them in "
-              "one or two lines, mention that they can be seen in the Portfolio section of this site, then offer an "
-              "estimate or a consultation. Always answer in the context of InnovateX Solution (its services, projects, "
-              "estimates and contact details).\n")
-
-
-class ChatSession:
-    """Streaming chat with tool calling over OpenRouter, with fallback across free models."""
-
-    def __init__(self, api_key: str, history: list):
-        self.api_key = api_key
-        self.history = [{"role": m["role"], "content": m["content"]} for m in history][-MAX_HISTORY:]
-
-    def _run_stream(self, model: str, msgs: list, state: dict, lite: bool = False,
-                    url: str = OPENROUTER_URL, key: str = None):
-        """Yield text chunks. Handles tool calls between streamed rounds."""
-        for _ in range(MAX_TOOL_ROUNDS):
-            payload = {"model": model, "messages": msgs, "tools": TOOL_SCHEMAS, "temperature": 0.5,
-                       "stream": True, "max_tokens": MAX_TOKENS}
-            if "openrouter" in url and not lite:  # (lite is the try index)  # 2nd try per model drops the optional reasoning field
-                payload["reasoning"] = {"effort": "low"}
-            if "openrouter" not in url:
-                payload["max_tokens"] = GEMINI_MAX_TOKENS
-                if lite == 0 and model not in BAD_EFFORT:
-                    payload["reasoning_effort"] = GEMINI_REASONING   # lighter thinking = faster first word
-                if getattr(self, "_smalltalk", False) or model in NO_TOOLS_MODELS:
-                    payload.pop("tools", None)             # no tool schema for greetings = smaller, faster request
-                if lite >= 2:                              # last Gemini try: no tools (graceful degrade)
-                    payload.pop("tools", None)
-                    msgs = [dict(m) for m in msgs]
-                    msgs[0]["content"] += ("\n\nTools are unavailable right now. Answer directly from the company and "
-                                           "portfolio information above; do not claim to have saved or booked anything.")
-                    payload["messages"] = msgs
-            text, calls, last_idx = "", {}, None
-            for chunk in post_stream(key or self.api_key, payload, url):
-                if not chunk.get("choices"):
-                    continue
-                delta = chunk["choices"][0].get("delta") or {}
-                if delta.get("content"):
-                    text += delta["content"]
-                    yield delta["content"]
-                for tc in delta.get("tool_calls") or []:
-                    idx = tc.get("index")
-                    if idx is None:  # Gemini often omits index: a new id/name means a new call
-                        idx = last_idx
-                        if idx is None or (tc.get("id") and calls[idx]["id"] and tc["id"] != calls[idx]["id"]) \
-                                or ((tc.get("function") or {}).get("name") and calls[idx]["name"]):
-                            idx = len(calls)
-                    last_idx = idx
-                    c = calls.setdefault(idx, {"id": "", "name": "", "args": "", "extra": None})
-                    if tc.get("extra_content"):  # Gemini 3 thought signature: must be echoed back
-                        c["extra"] = tc["extra_content"]
-                    if tc.get("id"):
-                        c["id"] = tc["id"]
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        c["name"] = fn["name"]
-                    if fn.get("arguments"):
-                        c["args"] += fn["arguments"]
-
-            calls = {i: c for i, c in calls.items() if c["name"]}
-            if not calls:
-                if not text.strip() and not state["text_shown"]:
-                    raise ValueError("empty response")
-                return
-            state["text_shown"] = state["text_shown"] or bool(text.strip())
-
-            def _tc(i, c):
-                d = {"id": c["id"] or f"call_{i}", "type": "function",
-                     "function": {"name": c["name"], "arguments": c["args"] or "{}"}}
-                if c.get("extra"):
-                    d["extra_content"] = c["extra"]  # thought_signature echoed back (required by Gemini 3.x)
-                return d
-            msgs.append({"role": "assistant", "content": text or None, "tool_calls": [
-                _tc(i, c) for i, c in calls.items()]})
-            for i, c in calls.items():
-                if c["name"] in WRITE_TOOLS:   # only actions that save something block a retry
-                    state["tools_ran"] = True
-                try:
-                    result = TOOL_FUNCS[c["name"]](**json.loads(c["args"] or "{}"))
-                except Exception as e:
-                    result = {"error": str(e)}
-                msgs.append({"role": "tool", "tool_call_id": c["id"] or f"call_{i}",
-                             "content": json.dumps(result, ensure_ascii=False)})
-        raise RuntimeError("too many tool rounds")
-
-    def _remember(self, prompt: str, reply: str):
-        self.history = (self.history + [{"role": "user", "content": prompt},
-                                        {"role": "assistant", "content": reply}])[-MAX_HISTORY:]
-
-    def stream_message(self, prompt: str):
-        """Generator of text chunks. Moves to the next free model when one is busy. Never retries after a
-        tool (e.g. a booking) already ran, so actions are never duplicated."""
-        self._smalltalk = _is_smalltalk(prompt)
-        base = [{"role": "system", "content": SYSTEM_PROMPT + portfolio_context()}] + self.history + \
-               [{"role": "user", "content": prompt}]
-        last_err = None
-        providers = build_providers()
-        if not providers:
-            raise RuntimeError("HTTP 401: no API key configured")
-        self._skip_gemini = False
-        for _prov, model, url, key in providers:
-            if _prov == "gemini" and (self._skip_gemini or model in DEAD_MODELS):
-                continue
-            for _attempt in range(3 if _prov == "gemini" else MODEL_ATTEMPTS):
-                lite = _attempt  # 0 = full, 1 = no reasoning_effort, 2 = no tools
-                state = {"text_shown": False, "tools_ran": False}
-                full = ""
-                try:
-                    for piece in self._run_stream(model, list(base), state, lite, url, key):
-                        full += piece
-                        yield piece
-                    if not full.strip():
-                        raise ValueError("empty response")
-                    self._remember(prompt, full)
-                    return
-                except Exception as e:
-                    last_err = e
-                    print(f"[{_prov} {model} try {_attempt + 1}] {str(e)[:200]}", file=sys.stderr)
-                    if full.strip():  # partial answer already shown: keep it, don't restart
-                        self._remember(prompt, full)
-                        return
-                    if state["tools_ran"]:
-                        raise  # an action already happened: do not retry
-                    if "HTTP 401" in str(e) or "HTTP 403" in str(e):
-                        if _prov == "gemini":  # bad Gemini key: skip the rest of Gemini, go to OpenRouter
-                            self._skip_gemini = True
-                        else:
-                            raise
-                        break
-                    if "HTTP 404" in str(e) and _prov == "gemini":
-                        DEAD_MODELS.add(model)
-                    if "HTTP 404" in str(e) or (_prov == "gemini" and "HTTP 429" in str(e)):
-                        break
-                    if "HTTP 400" in str(e) and lite == 0 and _prov == "gemini":
-                        BAD_EFFORT.add(model)  # remember: skip reasoning_effort for this model from now on
-                    if "HTTP 400" in str(e) and lite == 1 and _prov == "gemini":
-                        NO_TOOLS_MODELS.add(model)
-                    if "HTTP 400" in str(e) and lite < 2 and _prov == "gemini":
-                        continue  # retry: first without reasoning_effort, then without tools
-                    if "HTTP 400" in str(e):
-                        break  # model gone / rejects the request: go straight to the next model
-                    time.sleep(1)
-        raise last_err
-
-
-def create_chat(api_key: str, messages: list):
-    return ChatSession(api_key, messages)
-
-
 # ======================================================================
 # 3b) ACCOUNTS + CHAT HISTORY (SQLite "virtual" database, standard library only)
 # ======================================================================
@@ -813,9 +433,9 @@ T = {
         "badge": "AI • Data • Software • Security",
         "title": "Build smarter with AI &amp; software that works",
         "sub": "InnovateX Solution designs custom software, AI agents, data analytics and security solutions. "
-               "Chat with our AI agent or follow the step-by-step guide to get an instant estimate and book a consultation.",
+               "Follow the step-by-step guide to get an instant estimate and book a consultation.",
         "cta_wa": "💬 WhatsApp us", "cta_mail": "✉️ Email us",
-        "pills": ["🤖 AI agent 24/7", "🌍 English &amp; العربية", "⚡ Instant estimates", "📅 Easy consultation booking"],
+        "pills": ["🧠 AI solutions", "🌍 English &amp; العربية", "⚡ Instant estimates", "📅 Easy consultation booking"],
         "contact_title": "Talk to us", "email_lbl": "Email", "wa_lbl": "WhatsApp",
         "services": "Our services",
         "placeholder": "Type your message...",
@@ -889,9 +509,9 @@ T = {
         "badge": "ذكاء اصطناعي • بيانات • برمجيات • أمن سيبراني",
         "title": "ابنِ مستقبل أعمالك بحلول الذكاء الاصطناعي والبرمجة",
         "sub": "إنوفيتكس سوليوشن تصمّم برمجيات مخصصة ووكلاء ذكاء اصطناعي وتحليلات بيانات وحلولًا أمنية. "
-               "تحدّث مع وكيلنا الذكي أو اتبع الدليل خطوة بخطوة للحصول على تقدير فوري وحجز استشارة.",
+               "اتبع الدليل خطوة بخطوة للحصول على تقدير فوري وحجز استشارة.",
         "cta_wa": "💬 راسلنا على واتساب", "cta_mail": "✉️ راسلنا بالبريد",
-        "pills": ["🤖 وكيل ذكي 24/7", "🌍 العربية &amp; English", "⚡ تقدير فوري للأسعار", "📅 حجز استشارة بسهولة"],
+        "pills": ["🧠 حلول ذكاء اصطناعي", "🌍 العربية &amp; English", "⚡ تقدير فوري للأسعار", "📅 حجز استشارة بسهولة"],
         "contact_title": "تواصل معنا", "email_lbl": "البريد الإلكتروني", "wa_lbl": "واتساب",
         "services": "خدماتنا",
         "placeholder": "اكتب رسالتك...",
@@ -1425,6 +1045,16 @@ def render_guide(t: dict, lang: str):
 
 
 # ======================================================================
+# AGENT PLUG-IN POINT  (the AI chat was removed; add the new agent here)
+# ======================================================================
+def render_agent_placeholder(t: dict, lang: str):
+    """TODO: build the new agent UI here and call it from the "guide" page below.
+    Nothing calls an AI model right now. Business helpers you can reuse: get_company_info(), list_services(),
+    estimate_project_cost(), create_project_proposal(), book_consultation(), save_lead()."""
+    pass
+
+
+# ======================================================================
 # 5b) SIGN IN / CREATE ACCOUNT
 # ======================================================================
 def render_auth(t: dict):
@@ -1478,7 +1108,7 @@ def render_auth(t: dict):
 # ======================================================================
 # 6) PAGE
 # ======================================================================
-st.set_page_config(page_title="InnovateX Solution Agent", page_icon="🤖", layout="centered", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="InnovateX Solution", page_icon="💡", layout="centered", initial_sidebar_state="collapsed")
 
 st.session_state.setdefault("lang", "en")
 st.session_state.setdefault("theme", "Ocean 🌊")
@@ -1497,16 +1127,10 @@ st.markdown(build_css(st.session_state.theme), unsafe_allow_html=True)
 if lang == "ar":
     st.markdown(RTL_CSS, unsafe_allow_html=True)
 
-api_key = get_api_key() or get_gemini_key()
 user = {"id": 0, "name": "", "email": ""}  # no login: everyone is a guest, chat lives in the session only
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
-
-
-def clear_chat():
-    st.session_state.messages = []
-    st.session_state.pop("chat", None)
 
 
 with st.sidebar:
@@ -1514,15 +1138,9 @@ with st.sidebar:
     st.markdown("📧 " + EMAIL)
     st.markdown("📱 " + " | ".join(PHONES))
     st.link_button(t["cta_wa"], WHATSAPP_LINK)
-    if user:
-        st.divider()
-        st.button(t["clear"], key="clear_side", on_click=clear_chat)
-        transcript = "\n\n".join(f"[{m['role']}] {m['content']}" for m in st.session_state.messages) or "—"
-        st.download_button(t["download"], transcript, file_name="innovatex-chat.txt")
-
 # ---------- Top menu = separate pages ----------
-PAGES = {"en": [("home", "🏠 Home"), ("portfolio", "💼 Portfolio"), ("assistant", "🤖 Assistant"), ("contact", "📞 Contact")],
-         "ar": [("home", "🏠 الرئيسية"), ("portfolio", "💼 أعمالنا"), ("assistant", "🤖 المساعد"), ("contact", "📞 تواصل")]}
+PAGES = {"en": [("home", "🏠 Home"), ("portfolio", "💼 Portfolio"), ("guide", "🧭 Guide"), ("contact", "📞 Contact")],
+         "ar": [("home", "🏠 الرئيسية"), ("portfolio", "💼 أعمالنا"), ("guide", "🧭 الدليل"), ("contact", "📞 تواصل")]}
 _valid = [p for p, _ in PAGES["en"]]
 if "page" not in st.session_state:
     qp = st.query_params.get("page", "home")
@@ -1562,72 +1180,10 @@ if page == "home":
 elif page == "portfolio":
     render_portfolio(lang)
 
-elif page == "assistant":
-    st.markdown('<div id="assistant" class="sec-title">' + ("Ask our assistant" if lang == "en" else "اسأل المساعد") + '</div>',
-                unsafe_allow_html=True)
-    tab_chat, tab_guide = st.tabs([t["guide"]["tab_chat"], t["guide"]["tab_guide"]])
-
-    with tab_guide:
-        render_guide(t, lang)
-
-    with tab_chat:
-        if not api_key:
-            st.info(t["key_info"])
-        else:
-            if "chat" not in st.session_state:
-                st.session_state.chat = create_chat(api_key, st.session_state.messages)
-
-            cols = st.columns(len(t["quick"]) + 1)
-            for i, (label, text) in enumerate(t["quick"]):
-                if cols[i].button(label, key=f"quick{i}"):
-                    st.session_state.pending = text
-            cols[-1].button(t["clear"], key="clear_main", on_click=clear_chat)
-
-            # Messages go into a container that is created BEFORE the input bar, so the bar always stays
-            # below the whole conversation (including the reply that is being streamed right now).
-            chat_box = st.container()
-            prompt = st.chat_input(t["placeholder"])
-            if not prompt and st.session_state.get("pending"):
-                prompt = st.session_state.pop("pending")
-
-            with chat_box:
-                with st.chat_message("assistant"):
-                    st.markdown(t["greeting"])
-                for m in st.session_state.messages:
-                    with st.chat_message(m["role"]):
-                        st.markdown(m["content"])
-
-                if prompt:
-                    flag = moderate_input(prompt)
-                    if flag:
-                        # Profanity / hatred / politics: polite redirect from code. The message is neither sent
-                        # to the model nor stored in the history.
-                        with st.chat_message("assistant"):
-                            st.markdown(t["acct"]["guard_abuse" if flag == "abuse" else "guard_politics"])
-                    else:
-                        with st.chat_message("user"):
-                            st.markdown(prompt)
-                        with st.chat_message("assistant"):
-                            if is_contact_request(prompt):
-                                # Answered directly from code: instant and always the exact, correct details
-                                reply = f"{t['contact_intro']}\n\n{CONTACT_MD}"
-                                st.markdown(reply)
-                                st.session_state.messages += [{"role": "user", "content": prompt},
-                                                              {"role": "assistant", "content": reply}]
-                                st.session_state.pop("chat", None)  # rebuilt from saved history on the next message
-                            else:
-                                try:
-                                    reply = st.write_stream(st.session_state.chat.stream_message(prompt))
-                                    if not (reply or "").strip():   # never leave an empty bubble
-                                        reply = t["err_generic"] + "\n\n" + CONTACT_MD
-                                        st.markdown(reply)
-                                    st.session_state.messages += [{"role": "user", "content": prompt},
-                                                                  {"role": "assistant", "content": reply}]
-                                except Exception as e:
-                                    print(f"[chat error] {e}", file=sys.stderr)  # details stay in the server logs only
-                                    st.warning(t["busy"] if _is_busy(e) else t["err_generic"])
-                                    st.markdown(CONTACT_MD)   # always leave the visitor a way to reach the team
-                                    st.session_state.pop("chat", None)  # rebuilt cleanly from saved history next time
+elif page == "guide":
+    st.markdown('<div id="guide" class="sec-title">' + t["guide"]["tab_guide"] + '</div>', unsafe_allow_html=True)
+    render_guide(t, lang)
+    render_agent_placeholder(t, lang)  # <- new agent goes here
 
 else:
     st.markdown(contact_html(t), unsafe_allow_html=True)
