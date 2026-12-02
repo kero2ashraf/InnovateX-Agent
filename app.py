@@ -34,6 +34,7 @@ from pathlib import Path
 
 import streamlit as st
 import requests
+from functools import lru_cache
 
 # ======================================================================
 # 1) SETTINGS & COMPANY DATA
@@ -62,9 +63,16 @@ GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/compl
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 MODEL_ATTEMPTS = 2       # tries per model (we move to the next model instead of waiting)
-REQUEST_TIMEOUT = 25     # seconds before a try is abandoned
+REQUEST_TIMEOUT = 15     # seconds of silence before a try is abandoned (slow model -> next model quickly)
+CONNECT_TIMEOUT = 5
+# Speed knobs (env): GEMINI_REASONING = minimal|low|medium|high (default minimal = fastest first word),
+# GEMINI_QUICK=1 puts the lite models first (fastest, a bit less smart).
+GEMINI_REASONING = os.environ.get("GEMINI_REASONING", "").strip() or "minimal"
+GEMINI_QUICK = os.environ.get("GEMINI_QUICK", "").strip().lower() in ("1", "true", "yes", "on")
+BAD_EFFORT = set()       # models that rejected reasoning_effort once: not sent again (saves a failed round trip)
+NO_TOOLS_MODELS = set()  # models whose tool calls failed with 400: go straight to no-tools for them
 MAX_HISTORY = 10         # messages sent to the model on each turn
-GEMINI_MAX_TOKENS = 2048  # Gemini "thinking" tokens count here, so keep room for the visible answer
+GEMINI_MAX_TOKENS = 1536  # Gemini "thinking" tokens count here, so keep room for the visible answer
 DEAD_MODELS = set()      # model ids that returned 404 once: skipped for the rest of the process (saves a round trip)
 MAX_TOKENS = 1000        # cap on reply length (keeps answers fast)
 MAX_TOOL_ROUNDS = 5
@@ -422,7 +430,11 @@ def build_providers():
     gk = get_gemini_key()
     if gk:
         seen = []
-        for m in [GEMINI_MODEL] + GEMINI_FALLBACKS:
+        order = [GEMINI_MODEL] + GEMINI_FALLBACKS
+        if GEMINI_QUICK:
+            quick = [m for m in order if "lite" in m]
+            order = quick + [m for m in order if m not in quick]
+        for m in order:
             if m not in seen:
                 seen.append(m)
                 out.append(("gemini", m, GEMINI_URL, gk))
@@ -432,12 +444,22 @@ def build_providers():
     return out
 
 
+HTTP = requests.Session()  # keep-alive: reuses the TLS connection, saves ~0.2-0.5s per request after the first
+_SMALLTALK = ("hi", "hello", "hey", "thanks", "thank you", "ok", "okay", "bye", "مرحبا", "اهلا", "أهلا", "السلام عليكم",
+              "شكرا", "شكراً", "تمام", "هاي", "ازيك", "إزيك")
+
+
+def _is_smalltalk(text: str) -> bool:
+    t = (text or "").strip().lower().strip("!.?؟ ")
+    return t in _SMALLTALK
+
+
 def post_stream(api_key: str, payload: dict, url: str = OPENROUTER_URL):
     """POST to an OpenAI-compatible endpoint (Gemini or OpenRouter) and yield the parsed SSE chunks."""
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     if "openrouter" in url:
         headers.update({"HTTP-Referer": "https://innovatex.example", "X-Title": "InnovateX Solution Agent"})
-    r = requests.post(url, json=payload, stream=True, timeout=(10, REQUEST_TIMEOUT), headers=headers)
+    r = HTTP.post(url, json=payload, stream=True, timeout=(CONNECT_TIMEOUT, REQUEST_TIMEOUT), headers=headers)
     r.encoding = "utf-8"  # important for Arabic text
     if r.status_code != 200:
         body = r.text[:1500]
@@ -491,6 +513,7 @@ def _is_busy(err) -> bool:
     return any(x in msg for x in ("429", "502", "503", "504", "rate", "unavailable", "timed out", "timeout"))
 
 
+@lru_cache(maxsize=1)
 def portfolio_context() -> str:
     """Company-grounding text: the portfolio projects, so the agent can answer 'do you have an example for X?'."""
     try:
@@ -524,8 +547,10 @@ class ChatSession:
                 payload["reasoning"] = {"effort": "low"}
             if "openrouter" not in url:
                 payload["max_tokens"] = GEMINI_MAX_TOKENS
-                if lite == 0:
-                    payload["reasoning_effort"] = "low"   # lighter thinking = faster first word
+                if lite == 0 and model not in BAD_EFFORT:
+                    payload["reasoning_effort"] = GEMINI_REASONING   # lighter thinking = faster first word
+                if getattr(self, "_smalltalk", False) or model in NO_TOOLS_MODELS:
+                    payload.pop("tools", None)             # no tool schema for greetings = smaller, faster request
                 if lite >= 2:                              # last Gemini try: no tools (graceful degrade)
                     payload.pop("tools", None)
                     msgs = [dict(m) for m in msgs]
@@ -592,6 +617,7 @@ class ChatSession:
     def stream_message(self, prompt: str):
         """Generator of text chunks. Moves to the next free model when one is busy. Never retries after a
         tool (e.g. a booking) already ran, so actions are never duplicated."""
+        self._smalltalk = _is_smalltalk(prompt)
         base = [{"role": "system", "content": SYSTEM_PROMPT + portfolio_context()}] + self.history + \
                [{"role": "user", "content": prompt}]
         last_err = None
@@ -632,6 +658,10 @@ class ChatSession:
                         DEAD_MODELS.add(model)
                     if "HTTP 404" in str(e) or (_prov == "gemini" and "HTTP 429" in str(e)):
                         break
+                    if "HTTP 400" in str(e) and lite == 0 and _prov == "gemini":
+                        BAD_EFFORT.add(model)  # remember: skip reasoning_effort for this model from now on
+                    if "HTTP 400" in str(e) and lite == 1 and _prov == "gemini":
+                        NO_TOOLS_MODELS.add(model)
                     if "HTTP 400" in str(e) and lite < 2 and _prov == "gemini":
                         continue  # retry: first without reasoning_effort, then without tools
                     if "HTTP 400" in str(e):
@@ -1613,3 +1643,4 @@ except Exception as e:
     print(f"[keys] {e}", file=sys.stderr)
 
 st.markdown(f'<div class="footer">{t["footer"]}</div>', unsafe_allow_html=True)
+
