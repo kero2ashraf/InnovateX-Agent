@@ -885,13 +885,19 @@ html, body, [class*="css"], .stMarkdown, .stChatInput textarea {font-family:'Int
 .card:hover .ic {transform: scale(1.2) rotate(-6deg);}
 .card h4 {margin:.3rem 0 .2rem; font-size:1rem;}
 .card p {margin:0; font-size:.86rem; opacity:.8;}
-.pf-head {display:flex; gap:.7rem; align-items:flex-start; padding:.8rem 1rem; margin:.9rem 0 .5rem; border-radius:16px;
-  border:1px solid #8a9bd633; background:#ffffff08;}
-.pf-head .ic {font-size:1.7rem;}
-.pf-head h4 {margin:0 0 .2rem; font-size:1rem;}
-.pf-head p {margin:0; font-size:.86rem; opacity:.8;}
 .pf-tag {font-size:.72rem; font-weight:700; padding:.1rem .55rem; border-radius:999px; background:@ACC@22;
   border:1px solid @ACC@66; margin-inline-start:.4rem; vertical-align:middle;}
+.sec-title {position:relative; padding-inline-start:.8rem;}
+.sec-title::before {content:""; position:absolute; inset-inline-start:0; top:.15em; bottom:.15em; width:4px; border-radius:4px;
+  background: linear-gradient(180deg,@ACC@,@G3@);}
+.pf-desc {font-size:.95rem; line-height:1.6; opacity:.9; margin:.2rem 0 .8rem;}
+[data-testid="stExpander"] {border-radius:16px; border:1px solid #8a9bd633; background: linear-gradient(160deg,#ffffff10,#ffffff04);
+  margin-bottom:.6rem; overflow:hidden; transition: transform .2s ease, border-color .2s ease, box-shadow .2s ease;}
+[data-testid="stExpander"]:hover {border-color:@ACC@88; box-shadow:0 10px 26px @ACC@33; transform: translateY(-2px);}
+[data-testid="stExpander"] summary {padding:.75rem 1rem; font-weight:700;}
+[data-testid="stExpander"] summary:hover {color:@ACC@;}
+[data-testid="stExpander"] img {border-radius:12px; border:1px solid #8a9bd633; box-shadow:0 6px 18px rgba(0,0,0,.18);}
+[data-testid="stImageCaption"] {font-size:.78rem; opacity:.7;}
 .chosen {padding:.8rem 1rem; border-radius:14px; border:1px solid @ACC@66; background:@ACC@14; margin-bottom:.8rem;
   animation: fadeUp .4s ease both;}
 
@@ -925,7 +931,7 @@ html, body, [class*="css"], .stMarkdown, .stChatInput textarea {font-family:'Int
 """
 RTL_CSS = """
 <style>
-.hero, .grid, .contact, .sec-title, .pf-head, .chosen, .footer, [data-testid="stChatMessage"], .pills, .cta,
+.hero, .grid, .contact, .sec-title, .pf-desc, [data-testid="stExpander"] summary, .chosen, .footer, [data-testid="stChatMessage"], .pills, .cta,
 [data-testid="stForm"], .stRadio, .stSlider, .stTabs [data-baseweb="tab-list"] {direction: rtl; text-align: right;}
 html, body, [class*="css"], .stMarkdown, .stChatInput textarea {font-family:'Cairo','Inter',sans-serif;}
 .stChatInput textarea, [data-testid="stForm"] input, [data-testid="stForm"] textarea {direction: rtl;}
@@ -991,25 +997,31 @@ PF_TEXT = {
 }
 
 
+def _pf_image(col, f, caption=None):
+    try:
+        col.image(str(f), width="stretch", caption=caption)            # newer Streamlit
+    except TypeError:
+        col.image(str(f), use_container_width=True, caption=caption)   # older Streamlit
+
+
 def render_portfolio(lang: str):
-    """Portfolio section: one block per project with its description and images."""
+    """Portfolio section: click a project to open its description and images."""
     txt = PF_TEXT[lang]
     st.markdown(f'<div class="sec-title">{txt["title"]}</div>', unsafe_allow_html=True)
     st.caption(txt["note"])
     for p in PORTFOLIO:
-        st.markdown(
-            f'<div class="pf-head"><span class="ic">{p["icon"]}</span>'
-            f'<div><h4>{p["name"]} <span class="pf-tag">{p["tag"][lang]}</span></h4>'
-            f'<p>{p["desc"][lang]}</p></div></div>',
-            unsafe_allow_html=True,
-        )
-        imgs = [f for f in (PORTFOLIO_DIR / f'{p["img"]}_{i}.jpg' for i in (1, 2)) if f.exists()]
-        if imgs:
-            for col, f in zip(st.columns(len(imgs)), imgs):
-                try:
-                    col.image(str(f), width="stretch")            # newer Streamlit
-                except TypeError:
-                    col.image(str(f), use_container_width=True)   # older Streamlit
+        label = f'{p["name"]}  ·  {p["tag"][lang]}'
+        try:
+            box = st.expander(label, expanded=False, icon=p["icon"])
+        except TypeError:                      # older Streamlit has no icon argument
+            box = st.expander(f'{p["icon"]} {label}', expanded=False)
+        with box:
+            st.markdown(f'<div class="pf-desc">{p["desc"][lang]}</div>', unsafe_allow_html=True)
+            imgs = [f for f in (PORTFOLIO_DIR / f'{p["img"]}_{i}.jpg' for i in (1, 2)) if f.exists()]
+            if imgs:
+                for col, f in zip(st.columns(len(imgs)), imgs):
+                    _pf_image(col, f)
+
 
 # ======================================================================
 # 5) STEP-BY-STEP GUIDE (works without the AI model)
