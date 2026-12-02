@@ -1613,4 +1613,3 @@ except Exception as e:
     print(f"[keys] {e}", file=sys.stderr)
 
 st.markdown(f'<div class="footer">{t["footer"]}</div>', unsafe_allow_html=True)
-
