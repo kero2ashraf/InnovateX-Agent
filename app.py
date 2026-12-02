@@ -1,5 +1,5 @@
 """
-InnovateX Solution Agent  -  OpenRouter (free models) AI agent (only needs: streamlit + requests) + Streamlit marketing website.
+InnovateX Solution Agent  -  Gemini + OpenRouter (free models) AI agent (only needs: streamlit + requests) + Streamlit marketing website.
 
 New in this version:
   * Every visitor has an account (sign up / sign in) stored in a small SQLite database (Python standard library).
@@ -8,7 +8,9 @@ New in this version:
     and it respects the privacy of every user.
 
 Setup (macOS / Linux):
-    export OPENROUTER_API_KEY="your-new-key"
+    export GEMINI_API_KEY="your-google-ai-studio-key"   # primary (free key: https://aistudio.google.com/apikey)
+    export GEMINI_MODEL="gemini-3.5-flash"              # optional, any Gemini model id
+    export OPENROUTER_API_KEY="your-new-key"            # optional, last-resort fallback
     export INNOVATEX_DB="/path/to/innovatex.db"   # optional, default: innovatex.db next to app.py
 Run:
     python -W ignore -m streamlit run app.py
@@ -48,6 +50,16 @@ MODELS = [m.strip() for m in os.environ.get("OPENROUTER_MODELS", "").split(",") 
     "qwen/qwen3-next-80b-a3b-instruct:free",
     "openrouter/free",  # router: picks any available free model that supports tool calling
 ]
+
+# Google Gemini (primary). Free key from https://aistudio.google.com/apikey  (set GEMINI_API_KEY).
+# Model ids are configurable: export GEMINI_MODEL="gemini-3.5-flash"  (first choice)
+# and optionally GEMINI_FALLBACK_MODELS="gemini-3.1-flash-lite,gemini-2.5-flash" (comma separated).
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.5-flash"
+GEMINI_FALLBACKS = [m.strip() for m in os.environ.get("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()] or [
+    "gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite",
+]
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 MODEL_ATTEMPTS = 2       # tries per model (we move to the next model instead of waiting)
 REQUEST_TIMEOUT = 25     # seconds before a try is abandoned
@@ -384,16 +396,46 @@ def get_api_key():
     return None
 
 
-API_URL = "https://openrouter.ai/api/v1/chat/completions"
+def get_gemini_key():
+    """Read the Gemini key from GEMINI_API_KEY / GOOGLE_API_KEY env var or Streamlit secrets (never shown in the UI)."""
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        key = os.environ.get(name, "").strip()
+        if key:
+            return key
+    try:
+        for name in ("GEMINI_API_KEY", "gemini_api_key", "GOOGLE_API_KEY", "google_api_key"):
+            if name in st.secrets:
+                return str(st.secrets[name]).strip().strip('"').strip("'")
+        for _, value in st.secrets.items():  # tolerate a differently named secret holding a Google key
+            if isinstance(value, str) and value.strip().startswith("AIza"):
+                return value.strip()
+    except Exception:
+        pass
+    return None
 
 
-def post_stream(api_key: str, payload: dict):
-    """POST to OpenRouter and yield the parsed streaming (SSE) chunks. Uses only `requests`."""
-    r = requests.post(
-        API_URL, json=payload, stream=True, timeout=(10, REQUEST_TIMEOUT),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
-                 "HTTP-Referer": "https://innovatex.example", "X-Title": "InnovateX Solution Agent"},
-    )
+def build_providers():
+    """Ordered list of (provider, model, url, key): Gemini first, OpenRouter free models last."""
+    out = []
+    gk = get_gemini_key()
+    if gk:
+        seen = []
+        for m in [GEMINI_MODEL] + GEMINI_FALLBACKS:
+            if m not in seen:
+                seen.append(m)
+                out.append(("gemini", m, GEMINI_URL, gk))
+    ok = get_api_key()
+    if ok:
+        out += [("openrouter", m, OPENROUTER_URL, ok) for m in MODELS]
+    return out
+
+
+def post_stream(api_key: str, payload: dict, url: str = OPENROUTER_URL):
+    """POST to an OpenAI-compatible endpoint (Gemini or OpenRouter) and yield the parsed SSE chunks."""
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    if "openrouter" in url:
+        headers.update({"HTTP-Referer": "https://innovatex.example", "X-Title": "InnovateX Solution Agent"})
+    r = requests.post(url, json=payload, stream=True, timeout=(10, REQUEST_TIMEOUT), headers=headers)
     r.encoding = "utf-8"  # important for Arabic text
     if r.status_code != 200:
         raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
@@ -407,6 +449,8 @@ def post_stream(api_key: str, payload: dict):
             obj = json.loads(data)
         except ValueError:
             continue
+        if isinstance(obj, list):  # Gemini may wrap an error in a list
+            obj = obj[0] if obj and isinstance(obj[0], dict) else {}
         if obj.get("error"):
             raise RuntimeError(f"HTTP {obj['error'].get('code', '')}: {obj['error'].get('message', obj['error'])}")
         yield obj
@@ -443,6 +487,22 @@ def _is_busy(err) -> bool:
     return any(x in msg for x in ("429", "502", "503", "504", "rate", "unavailable", "timed out", "timeout"))
 
 
+def portfolio_context() -> str:
+    """Company-grounding text: the portfolio projects, so the agent can answer 'do you have an example for X?'."""
+    try:
+        lines = [f"- {p['name']} ({p['tag']['en']}): {p['desc']['en']}" for p in PORTFOLIO]
+    except Exception:
+        return ""
+    return ("\n\nInnovateX portfolio (real projects you can cite as examples; answer from these, never invent others):\n"
+            + "\n".join(lines)
+            + "\nWhen a visitor asks for an example in their field (e.g. restaurants -> Zayka Kitchen and Shofra POS; "
+              "clinics -> ClinicOS and Ri'aya AI; hotels -> Nuzul; real estate -> Marasi; retail -> Souq AI; "
+              "education -> Ostaz Hub; delivery/logistics -> RouteMate), name the matching project(s), describe them in "
+              "one or two lines, mention that they can be seen in the Portfolio section of this site, then offer an "
+              "estimate or a consultation. Always answer in the context of InnovateX Solution (its services, projects, "
+              "estimates and contact details).\n")
+
+
 class ChatSession:
     """Streaming chat with tool calling over OpenRouter, with fallback across free models."""
 
@@ -450,15 +510,18 @@ class ChatSession:
         self.api_key = api_key
         self.history = [{"role": m["role"], "content": m["content"]} for m in history][-MAX_HISTORY:]
 
-    def _run_stream(self, model: str, msgs: list, state: dict, lite: bool = False):
+    def _run_stream(self, model: str, msgs: list, state: dict, lite: bool = False,
+                    url: str = OPENROUTER_URL, key: str = None):
         """Yield text chunks. Handles tool calls between streamed rounds."""
         for _ in range(MAX_TOOL_ROUNDS):
             payload = {"model": model, "messages": msgs, "tools": TOOL_SCHEMAS, "temperature": 0.5,
                        "stream": True, "max_tokens": MAX_TOKENS}
-            if not lite:  # 2nd try per model drops the optional reasoning field (some models reject it)
+            if "openrouter" in url and not lite:  # 2nd try per model drops the optional reasoning field
                 payload["reasoning"] = {"effort": "low"}
+            if "openrouter" not in url and lite:  # Gemini 2nd try: no tools (graceful degrade)
+                payload.pop("tools", None)
             text, calls = "", {}
-            for chunk in post_stream(self.api_key, payload):
+            for chunk in post_stream(key or self.api_key, payload, url):
                 if not chunk.get("choices"):
                     continue
                 delta = chunk["choices"][0].get("delta") or {}
@@ -504,29 +567,45 @@ class ChatSession:
     def stream_message(self, prompt: str):
         """Generator of text chunks. Moves to the next free model when one is busy. Never retries after a
         tool (e.g. a booking) already ran, so actions are never duplicated."""
-        base = [{"role": "system", "content": SYSTEM_PROMPT}] + self.history + \
+        base = [{"role": "system", "content": SYSTEM_PROMPT + portfolio_context()}] + self.history + \
                [{"role": "user", "content": prompt}]
         last_err = None
-        for model in MODELS:
+        providers = build_providers()
+        if not providers:
+            raise RuntimeError("HTTP 401: no API key configured")
+        self._skip_gemini = False
+        for _prov, model, url, key in providers:
+            if _prov == "gemini" and self._skip_gemini:
+                continue
             for _attempt in range(MODEL_ATTEMPTS):
                 lite = _attempt > 0
                 state = {"text_shown": False, "tools_ran": False}
                 full = ""
                 try:
-                    for piece in self._run_stream(model, list(base), state, lite):
+                    for piece in self._run_stream(model, list(base), state, lite, url, key):
                         full += piece
                         yield piece
                     self._remember(prompt, full)
                     return
                 except Exception as e:
                     last_err = e
-                    print(f"[model {model} try {_attempt + 1}] {str(e)[:200]}", file=sys.stderr)
+                    print(f"[{_prov} {model} try {_attempt + 1}] {str(e)[:200]}", file=sys.stderr)
                     if full:  # partial answer already shown: keep it, don't restart
                         self._remember(prompt, full)
                         return
-                    if state["tools_ran"] or "401" in str(e):
-                        raise  # an action already happened, or the key is bad: do not retry
-                    if "HTTP 404" in str(e) or "HTTP 400" in str(e):
+                    if state["tools_ran"]:
+                        raise  # an action already happened: do not retry
+                    if "HTTP 401" in str(e) or "HTTP 403" in str(e):
+                        if _prov == "gemini":  # bad Gemini key: skip the rest of Gemini, go to OpenRouter
+                            self._skip_gemini = True
+                        else:
+                            raise
+                        break
+                    if "HTTP 404" in str(e) or (_prov == "gemini" and "HTTP 429" in str(e)):
+                        break
+                    if "HTTP 400" in str(e) and not lite and _prov == "gemini":
+                        continue  # retry once without tools
+                    if "HTTP 400" in str(e):
                         break  # model gone / rejects the request: go straight to the next model
                     time.sleep(1)
         raise last_err
@@ -1343,7 +1422,7 @@ st.markdown(build_css(st.session_state.theme), unsafe_allow_html=True)
 if lang == "ar":
     st.markdown(RTL_CSS, unsafe_allow_html=True)
 
-api_key = get_api_key()
+api_key = get_api_key() or get_gemini_key()
 user = {"id": 0, "name": "", "email": ""}  # no login: everyone is a guest, chat lives in the session only
 
 if "messages" not in st.session_state:
