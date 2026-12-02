@@ -54,9 +54,9 @@ MODELS = [m.strip() for m in os.environ.get("OPENROUTER_MODELS", "").split(",") 
 # Google Gemini (primary). Free key from https://aistudio.google.com/apikey  (set GEMINI_API_KEY).
 # Model ids are configurable: export GEMINI_MODEL="gemini-3.5-flash"  (first choice)
 # and optionally GEMINI_FALLBACK_MODELS="gemini-3.1-flash-lite,gemini-2.5-flash" (comma separated).
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.5-flash"
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.8-flash"  # confirm this id in AI Studio
 GEMINI_FALLBACKS = [m.strip() for m in os.environ.get("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()] or [
-    "gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite",
+    "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite",
 ]
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -64,6 +64,8 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 MODEL_ATTEMPTS = 2       # tries per model (we move to the next model instead of waiting)
 REQUEST_TIMEOUT = 25     # seconds before a try is abandoned
 MAX_HISTORY = 10         # messages sent to the model on each turn
+GEMINI_MAX_TOKENS = 2048  # Gemini "thinking" tokens count here, so keep room for the visible answer
+DEAD_MODELS = set()      # model ids that returned 404 once: skipped for the rest of the process (saves a round trip)
 MAX_TOKENS = 1000        # cap on reply length (keeps answers fast)
 MAX_TOOL_ROUNDS = 5
 
@@ -516,10 +518,14 @@ class ChatSession:
         for _ in range(MAX_TOOL_ROUNDS):
             payload = {"model": model, "messages": msgs, "tools": TOOL_SCHEMAS, "temperature": 0.5,
                        "stream": True, "max_tokens": MAX_TOKENS}
-            if "openrouter" in url and not lite:  # 2nd try per model drops the optional reasoning field
+            if "openrouter" in url and not lite:  # (lite is the try index)  # 2nd try per model drops the optional reasoning field
                 payload["reasoning"] = {"effort": "low"}
-            if "openrouter" not in url and lite:  # Gemini 2nd try: no tools (graceful degrade)
-                payload.pop("tools", None)
+            if "openrouter" not in url:
+                payload["max_tokens"] = GEMINI_MAX_TOKENS
+                if lite == 0:
+                    payload["reasoning_effort"] = "low"   # lighter thinking = faster first word
+                if lite >= 2:                              # last Gemini try: no tools (graceful degrade)
+                    payload.pop("tools", None)
             text, calls = "", {}
             for chunk in post_stream(key or self.api_key, payload, url):
                 if not chunk.get("choices"):
@@ -575,9 +581,9 @@ class ChatSession:
             raise RuntimeError("HTTP 401: no API key configured")
         self._skip_gemini = False
         for _prov, model, url, key in providers:
-            if _prov == "gemini" and self._skip_gemini:
+            if _prov == "gemini" and (self._skip_gemini or model in DEAD_MODELS):
                 continue
-            for _attempt in range(MODEL_ATTEMPTS):
+            for _attempt in range(3 if _prov == "gemini" else MODEL_ATTEMPTS):
                 lite = _attempt > 0
                 state = {"text_shown": False, "tools_ran": False}
                 full = ""
@@ -585,12 +591,14 @@ class ChatSession:
                     for piece in self._run_stream(model, list(base), state, lite, url, key):
                         full += piece
                         yield piece
+                    if not full.strip():
+                        raise ValueError("empty response")
                     self._remember(prompt, full)
                     return
                 except Exception as e:
                     last_err = e
                     print(f"[{_prov} {model} try {_attempt + 1}] {str(e)[:200]}", file=sys.stderr)
-                    if full:  # partial answer already shown: keep it, don't restart
+                    if full.strip():  # partial answer already shown: keep it, don't restart
                         self._remember(prompt, full)
                         return
                     if state["tools_ran"]:
@@ -601,10 +609,12 @@ class ChatSession:
                         else:
                             raise
                         break
+                    if "HTTP 404" in str(e) and _prov == "gemini":
+                        DEAD_MODELS.add(model)
                     if "HTTP 404" in str(e) or (_prov == "gemini" and "HTTP 429" in str(e)):
                         break
-                    if "HTTP 400" in str(e) and not lite and _prov == "gemini":
-                        continue  # retry once without tools
+                    if "HTTP 400" in str(e) and lite < 2 and _prov == "gemini":
+                        continue  # retry: first without reasoning_effort, then without tools
                     if "HTTP 400" in str(e):
                         break  # model gone / rejects the request: go straight to the next model
                     time.sleep(1)
@@ -981,6 +991,11 @@ html, body, [class*="css"], .stMarkdown, .stChatInput textarea {font-family:'Int
 .sec-title {position:relative; padding-inline-start:.8rem;}
 .sec-title::before {content:""; position:absolute; inset-inline-start:0; top:.15em; bottom:.15em; width:4px; border-radius:4px;
   background: linear-gradient(180deg,@ACC@,@G3@);}
+.st-key-topnav {position:sticky; top:2.8rem; z-index:50; padding:.35rem .5rem; margin:.2rem 0 1.2rem; border-radius:18px; backdrop-filter: blur(10px); background:#8a9bd61a; border:1px solid #8a9bd633;}
+.st-key-topnav button {border-radius:999px !important; font-weight:700;}
+.st-key-topnav button[kind="primary"] {background:@ACC@ !important; border-color:@ACC@ !important; color:#fff !important;}
+.st-key-topnav [data-testid="stHorizontalBlock"] {gap:.4rem; flex-wrap:nowrap;}
+.st-key-topnav [data-testid="stColumn"] {min-width:0 !important;}
 .topnav {position:sticky; top:2.8rem; z-index:50; display:flex; gap:.5rem; flex-wrap:wrap; justify-content:center; margin:.2rem 0 1.2rem; padding:.45rem; border-radius:999px; backdrop-filter: blur(10px); background:#8a9bd61a; border:1px solid #8a9bd633;}
 .topnav a {padding:.3rem .95rem; border-radius:999px; font-weight:700; font-size:.9rem; text-decoration:none; color:inherit; transition:.2s;}
 .topnav a:hover {background:@ACC@33; color:@ACC@;}
@@ -1193,11 +1208,27 @@ PF_KEYS_JS = """
     list.forEach(function (d, k) { toggle(d, k === i); });
     show(list[i]);
   }
+  function pend() {
+    if (!P.__pfPending) return;
+    var n = 0; if (P.__pfIv) P.clearInterval(P.__pfIv);
+    P.__pfIv = P.setInterval(function () {
+      var l = items();
+      if (l.length) { P.clearInterval(P.__pfIv); P.__pfPending = false; openIdx(l, 0); }
+      else if (++n > 60) { P.clearInterval(P.__pfIv); P.__pfPending = false; }
+    }, 100);
+  }
   P.__pfKeys = function (e) {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     var a = D.activeElement, tag = a ? a.tagName : '';
     if ((tag === 'INPUT' && !/^(radio|checkbox|button)$/.test(a.type)) || tag === 'TEXTAREA' || tag === 'SELECT' || (a && a.isContentEditable)) return;
-    var list = items(); if (!list.length) return;
+    var list = items();
+    if (!list.length) {
+      if (e.key === 'p' || e.key === 'P') {
+        var nb = D.querySelector('.st-key-nav_portfolio button'); if (!nb) return;
+        P.__pfPending = true; nb.click(); e.preventDefault(); pend();
+      }
+      return;
+    }
     var cur = list.findIndex(isOpen), k = e.key, rtl = D.documentElement.dir === 'rtl' || !!D.querySelector('[dir="rtl"]');
     var handled = false;
     if (k === 'p' || k === 'P') { openIdx(list, cur < 0 ? 0 : cur); handled = true; }
@@ -1210,6 +1241,7 @@ PF_KEYS_JS = """
     if (handled) { e.preventDefault(); e.stopPropagation(); }
   };
   D.addEventListener('keydown', P.__pfKeys, true);
+  pend();
 })();
 </script>
 """
@@ -1237,14 +1269,6 @@ def render_portfolio(lang: str):
                     for tab, f in zip(st.tabs([str(i) for i in range(1, len(imgs) + 1)]), imgs):
                         with tab:
                             _pf_image(st, f)
-    try:
-        if hasattr(st, "iframe"):                  # newer Streamlit
-            st.iframe(PF_KEYS_JS, height=1)
-        else:
-            import streamlit.components.v1 as components
-            components.html(PF_KEYS_JS, height=0)
-    except Exception as e:                         # keyboard keys are optional; never break the page
-        print(f"[keys] {e}", file=sys.stderr)
 
 
 # ======================================================================
@@ -1445,40 +1469,49 @@ with st.sidebar:
         transcript = "\n\n".join(f"[{m['role']}] {m['content']}" for m in st.session_state.messages) or "—"
         st.download_button(t["download"], transcript, file_name="innovatex-chat.txt")
 
-# ---------- Hero ----------
-pills = "".join(f'<span class="pill">{p}</span>' for p in t["pills"])
-st.markdown(
-    f'<div class="hero"><span class="badge">{t["badge"]}</span>'
-    f'<h1><span>{t["title"]}</span></h1><p>{t["sub"]}</p><div class="pills">{pills}</div>'
-    f'<div class="cta"><a class="primary" href="{WHATSAPP_LINK}" target="_blank">{t["cta_wa"]}</a>'
-    f'<a class="ghost" href="mailto:{EMAIL}">{t["cta_mail"]}</a></div></div>',
-    unsafe_allow_html=True,
-)
+# ---------- Top menu = separate pages ----------
+PAGES = {"en": [("home", "🏠 Home"), ("portfolio", "💼 Portfolio"), ("assistant", "🤖 Assistant"), ("contact", "📞 Contact")],
+         "ar": [("home", "🏠 الرئيسية"), ("portfolio", "💼 أعمالنا"), ("assistant", "🤖 المساعد"), ("contact", "📞 تواصل")]}
+_valid = [p for p, _ in PAGES["en"]]
+if "page" not in st.session_state:
+    qp = st.query_params.get("page", "home")
+    st.session_state.page = qp if qp in _valid else "home"
 
-# ---------- Section menu ----------
-NAV = {"en": [("services", "Services"), ("portfolio", "Portfolio"), ("assistant", "Assistant"), ("contact", "Contact")],
-       "ar": [("services", "خدماتنا"), ("portfolio", "أعمالنا"), ("assistant", "المساعد"), ("contact", "تواصل")]}
-st.markdown('<div class="topnav">' + "".join(f'<a href="#{i}">{n}</a>' for i, n in NAV[lang]) + '</div>',
-            unsafe_allow_html=True)
 
-# ---------- Contact cards (email + both phone numbers) ----------
-st.markdown(contact_html(t), unsafe_allow_html=True)
+def go_page(p):
+    st.session_state.page = p
+    st.query_params["page"] = p
 
-# ---------- Service cards ----------
-cards = "".join(
-    f'<div class="card"><div class="ic">{v["icon"]}</div>'
-    f'<h4>{v["ar"] if lang == "ar" else k}</h4>'
-    f'<p>{v["description_ar"] if lang == "ar" else v["description"]}</p></div>'
-    for k, v in SERVICES.items()
-)
-st.markdown(f'<div id="services" class="sec-title">{t["services"]}</div><div class="grid">{cards}</div>',
-            unsafe_allow_html=True)
 
-# ---------- Portfolio ----------
-render_portfolio(lang)
+with st.container(key="topnav"):
+    for col, (pid, label) in zip(st.columns(len(PAGES[lang])), PAGES[lang]):
+        with col:
+            st.button(label, key=f"nav_{pid}", on_click=go_page, args=(pid,), width="stretch",
+                      type="primary" if st.session_state.page == pid else "secondary")
+page = st.session_state.page
 
-# ---------- Account gate, then Chat + Guide tabs ----------
-if True:
+if page == "home":
+    pills = "".join(f'<span class="pill">{p}</span>' for p in t["pills"])
+    st.markdown(
+        f'<div class="hero"><span class="badge">{t["badge"]}</span>'
+        f'<h1><span>{t["title"]}</span></h1><p>{t["sub"]}</p><div class="pills">{pills}</div>'
+        f'<div class="cta"><a class="primary" href="{WHATSAPP_LINK}" target="_blank">{t["cta_wa"]}</a>'
+        f'<a class="ghost" href="mailto:{EMAIL}">{t["cta_mail"]}</a></div></div>',
+        unsafe_allow_html=True,
+    )
+    cards = "".join(
+        f'<div class="card"><div class="ic">{v["icon"]}</div>'
+        f'<h4>{v["ar"] if lang == "ar" else k}</h4>'
+        f'<p>{v["description_ar"] if lang == "ar" else v["description"]}</p></div>'
+        for k, v in SERVICES.items()
+    )
+    st.markdown(f'<div id="services" class="sec-title">{t["services"]}</div><div class="grid">{cards}</div>',
+                unsafe_allow_html=True)
+
+elif page == "portfolio":
+    render_portfolio(lang)
+
+elif page == "assistant":
     st.markdown('<div id="assistant" class="sec-title">' + ("Ask our assistant" if lang == "en" else "اسأل المساعد") + '</div>',
                 unsafe_allow_html=True)
     tab_chat, tab_guide = st.tabs([t["guide"]["tab_chat"], t["guide"]["tab_guide"]])
@@ -1534,6 +1567,9 @@ if True:
                             else:
                                 try:
                                     reply = st.write_stream(st.session_state.chat.stream_message(prompt))
+                                    if not (reply or "").strip():   # never leave an empty bubble
+                                        reply = t["err_generic"] + "\n\n" + CONTACT_MD
+                                        st.markdown(reply)
                                     st.session_state.messages += [{"role": "user", "content": prompt},
                                                                   {"role": "assistant", "content": reply}]
                                 except Exception as e:
@@ -1542,7 +1578,18 @@ if True:
                                     st.markdown(CONTACT_MD)   # always leave the visitor a way to reach the team
                                     st.session_state.pop("chat", None)  # rebuilt cleanly from saved history next time
 
-st.markdown('<div id="contact"></div>', unsafe_allow_html=True)
-st.markdown(contact_html(t), unsafe_allow_html=True)
+else:
+    st.markdown(contact_html(t), unsafe_allow_html=True)
+
+# keyboard shortcuts script lives on every page (P jumps to the Portfolio page)
+try:
+    if hasattr(st, "iframe"):
+        st.iframe(PF_KEYS_JS, height=1)
+    else:
+        import streamlit.components.v1 as components
+        components.html(PF_KEYS_JS, height=0)
+except Exception as e:
+    print(f"[keys] {e}", file=sys.stderr)
+
 st.markdown(f'<div class="footer">{t["footer"]}</div>', unsafe_allow_html=True)
 
