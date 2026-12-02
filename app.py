@@ -440,7 +440,9 @@ def post_stream(api_key: str, payload: dict, url: str = OPENROUTER_URL):
     r = requests.post(url, json=payload, stream=True, timeout=(10, REQUEST_TIMEOUT), headers=headers)
     r.encoding = "utf-8"  # important for Arabic text
     if r.status_code != 200:
-        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
+        body = r.text[:1500]
+        print(f"[http-error] {r.status_code} {url.split('/')[2]} model={payload.get('model')}: {body}", file=sys.stderr)
+        raise RuntimeError(f"HTTP {r.status_code}: {body[:300]}")
     for line in r.iter_lines(decode_unicode=True):
         if not line or not line.startswith("data:"):
             continue  # skips keep-alive comments such as ": OPENROUTER PROCESSING"
@@ -526,7 +528,11 @@ class ChatSession:
                     payload["reasoning_effort"] = "low"   # lighter thinking = faster first word
                 if lite >= 2:                              # last Gemini try: no tools (graceful degrade)
                     payload.pop("tools", None)
-            text, calls = "", {}
+                    msgs = [dict(m) for m in msgs]
+                    msgs[0]["content"] += ("\n\nTools are unavailable right now. Answer directly from the company and "
+                                           "portfolio information above; do not claim to have saved or booked anything.")
+                    payload["messages"] = msgs
+            text, calls, last_idx = "", {}, None
             for chunk in post_stream(key or self.api_key, payload, url):
                 if not chunk.get("choices"):
                     continue
@@ -535,7 +541,16 @@ class ChatSession:
                     text += delta["content"]
                     yield delta["content"]
                 for tc in delta.get("tool_calls") or []:
-                    c = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
+                    idx = tc.get("index")
+                    if idx is None:  # Gemini often omits index: a new id/name means a new call
+                        idx = last_idx
+                        if idx is None or (tc.get("id") and calls[idx]["id"] and tc["id"] != calls[idx]["id"]) \
+                                or ((tc.get("function") or {}).get("name") and calls[idx]["name"]):
+                            idx = len(calls)
+                    last_idx = idx
+                    c = calls.setdefault(idx, {"id": "", "name": "", "args": "", "extra": None})
+                    if tc.get("extra_content"):  # Gemini 3 thought signature: must be echoed back
+                        c["extra"] = tc["extra_content"]
                     if tc.get("id"):
                         c["id"] = tc["id"]
                     fn = tc.get("function") or {}
@@ -551,10 +566,14 @@ class ChatSession:
                 return
             state["text_shown"] = state["text_shown"] or bool(text.strip())
 
-            msgs.append({"role": "assistant", "content": text, "tool_calls": [
-                {"id": c["id"] or f"call_{i}", "type": "function",
-                 "function": {"name": c["name"], "arguments": c["args"] or "{}"}}
-                for i, c in calls.items()]})
+            def _tc(i, c):
+                d = {"id": c["id"] or f"call_{i}", "type": "function",
+                     "function": {"name": c["name"], "arguments": c["args"] or "{}"}}
+                if c.get("extra"):
+                    d["extra_content"] = c["extra"]  # thought_signature echoed back (required by Gemini 3.x)
+                return d
+            msgs.append({"role": "assistant", "content": text or None, "tool_calls": [
+                _tc(i, c) for i, c in calls.items()]})
             for i, c in calls.items():
                 if c["name"] in WRITE_TOOLS:   # only actions that save something block a retry
                     state["tools_ran"] = True
@@ -584,7 +603,7 @@ class ChatSession:
             if _prov == "gemini" and (self._skip_gemini or model in DEAD_MODELS):
                 continue
             for _attempt in range(3 if _prov == "gemini" else MODEL_ATTEMPTS):
-                lite = _attempt > 0
+                lite = _attempt  # 0 = full, 1 = no reasoning_effort, 2 = no tools
                 state = {"text_shown": False, "tools_ran": False}
                 full = ""
                 try:
@@ -991,12 +1010,14 @@ html, body, [class*="css"], .stMarkdown, .stChatInput textarea {font-family:'Int
 .sec-title {position:relative; padding-inline-start:.8rem;}
 .sec-title::before {content:""; position:absolute; inset-inline-start:0; top:.15em; bottom:.15em; width:4px; border-radius:4px;
   background: linear-gradient(180deg,@ACC@,@G3@);}
-.st-key-topnav {position:sticky; top:2.8rem; z-index:50; padding:.35rem .5rem; margin:.2rem 0 1.2rem; border-radius:18px; backdrop-filter: blur(10px); background:#8a9bd61a; border:1px solid #8a9bd633;}
+[data-testid="stLayoutWrapper"]:has(> .st-key-topnav), div:has(> .st-key-topnav) {display:contents !important;}
+@media (max-width:640px){.st-key-topnav button{padding:.25rem .15rem !important;} .st-key-topnav button p{font-size:.72rem !important; white-space:nowrap !important; overflow:visible !important; text-overflow:clip !important;} .st-key-topnav [data-testid="stHorizontalBlock"]{gap:.2rem;} .st-key-topnav{padding:.3rem .25rem;}}
+.st-key-topnav {position:sticky; top:var(--kx-hdr,4.4rem); z-index:50; padding:.35rem .5rem; margin:.2rem 0 1.2rem; border-radius:18px; backdrop-filter: blur(10px); background:#8a9bd61a; border:1px solid #8a9bd633;}
 .st-key-topnav button {border-radius:999px !important; font-weight:700;}
 .st-key-topnav button[kind="primary"] {background:@ACC@ !important; border-color:@ACC@ !important; color:#fff !important;}
 .st-key-topnav [data-testid="stHorizontalBlock"] {gap:.4rem; flex-wrap:nowrap;}
 .st-key-topnav [data-testid="stColumn"] {min-width:0 !important;}
-.topnav {position:sticky; top:2.8rem; z-index:50; display:flex; gap:.5rem; flex-wrap:wrap; justify-content:center; margin:.2rem 0 1.2rem; padding:.45rem; border-radius:999px; backdrop-filter: blur(10px); background:#8a9bd61a; border:1px solid #8a9bd633;}
+.topnav {position:sticky; top:var(--kx-hdr,4.4rem); z-index:50; display:flex; gap:.5rem; flex-wrap:wrap; justify-content:center; margin:.2rem 0 1.2rem; padding:.45rem; border-radius:999px; backdrop-filter: blur(10px); background:#8a9bd61a; border:1px solid #8a9bd633;}
 .topnav a {padding:.3rem .95rem; border-radius:999px; font-weight:700; font-size:.9rem; text-decoration:none; color:inherit; transition:.2s;}
 .topnav a:hover {background:@ACC@33; color:@ACC@;}
 html {scroll-behavior:smooth;}
