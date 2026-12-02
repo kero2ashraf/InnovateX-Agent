@@ -6,6 +6,7 @@ New in this version:
     Passwords are stored only as salted PBKDF2 hashes. Each user's chat history lives in the DB and is private.
   * The agent stays polite and neutral: no profanity, hatred or politics, focused on InnovateX and related topics,
     and it respects the privacy of every user.
+  * Portfolio section (project name, description, tags and images) shown to everyone, before sign-in.
 
 Setup (macOS / Linux):
     export OPENROUTER_API_KEY="your-new-key"
@@ -56,6 +57,28 @@ PROPOSALS_DIR = BASE_DIR / "proposals"
 LEADS_FILE = BASE_DIR / "leads.csv"
 BOOKINGS_FILE = BASE_DIR / "bookings.csv"
 DB_FILE = Path(os.environ.get("INNOVATEX_DB") or (BASE_DIR / "innovatex.db"))  # accounts + chat history
+
+PORTFOLIO_DIR = BASE_DIR / "portfolio"   # put your screenshots here: portfolio/project1-1.png ...
+
+# Edit this list with your real projects. "images" can be file names inside the portfolio/ folder or full URLs.
+PROJECTS = [
+    {
+        "name": "Project One",
+        "name_ar": "المشروع الأول",
+        "description": "Short description of what the project does and the result it delivered.",
+        "description_ar": "وصف مختصر لما يفعله المشروع والنتيجة التي حققها.",
+        "tags": ["RAG", "Streamlit", "LLM"],
+        "images": ["project1-1.png", "project1-2.png"],
+    },
+    {
+        "name": "Project Two",
+        "name_ar": "المشروع الثاني",
+        "description": "Short description of the second project.",
+        "description_ar": "وصف مختصر للمشروع الثاني.",
+        "tags": ["Data Science", "Dashboard"],
+        "images": ["project2-1.png"],
+    },
+]
 
 PBKDF2_ROUNDS = 200_000   # password hashing cost
 MAX_LOGIN_FAILS = 5       # failed sign-ins before a short lock
@@ -668,6 +691,7 @@ T = {
         "pills": ["🤖 AI agent 24/7", "🌍 English &amp; العربية", "⚡ Instant estimates", "📅 Easy consultation booking"],
         "contact_title": "Talk to us", "email_lbl": "Email", "wa_lbl": "WhatsApp",
         "services": "Our services",
+        "portfolio": "Portfolio",
         "placeholder": "Type your message...",
         "greeting": "Hi! 👋 I'm the InnovateX Solution Agent. Tell me which service you're interested in and "
                     "I'll guide you step by step — or use the “Step-by-step guide” tab.",
@@ -744,6 +768,7 @@ T = {
         "pills": ["🤖 وكيل ذكي 24/7", "🌍 العربية &amp; English", "⚡ تقدير فوري للأسعار", "📅 حجز استشارة بسهولة"],
         "contact_title": "تواصل معنا", "email_lbl": "البريد الإلكتروني", "wa_lbl": "واتساب",
         "services": "خدماتنا",
+        "portfolio": "أعمالنا",
         "placeholder": "اكتب رسالتك...",
         "greeting": "أهلًا! 👋 أنا وكيل إنوفيتكس سوليوشن. قل لي أي خدمة تهمّك وسأرشدك خطوة بخطوة، "
                     "أو استخدم تبويب «دليل خطوة بخطوة».",
@@ -898,6 +923,16 @@ html, body, [class*="css"], .stMarkdown, .stChatInput textarea {font-family:'Int
 .stTabs [data-baseweb="tab"] {font-weight:700;}
 .stTabs [data-baseweb="tab-highlight"] {background:@ACC@;}
 .stProgress > div > div > div > div {background: linear-gradient(90deg,@ACC@,@G3@);}
+
+.proj {padding:1rem 1.2rem; border-radius:16px; border:1px solid #8a9bd633; margin:.9rem 0 .5rem;
+  background: linear-gradient(160deg,#ffffff10,#ffffff04); animation: fadeUp .6s ease both;
+  border-left:4px solid @ACC@;}
+.proj h4 {margin:0 0 .3rem; font-size:1.05rem;}
+.proj p {margin:0 0 .5rem; font-size:.9rem; opacity:.85;}
+.tag {display:inline-block; margin:.15rem .3rem .15rem 0; padding:.15rem .6rem; border-radius:999px;
+  font-size:.75rem; background:@ACC@22; border:1px solid @ACC@55;}
+[data-testid="stImage"] img {border-radius:12px; border:1px solid #8a9bd633;}
+
 .footer {text-align:center; opacity:.7; font-size:.82rem; margin:1.2rem 0 .4rem;}
 
 [data-testid="stSidebar"] {background: linear-gradient(180deg,@G1@,@G2@);}
@@ -918,11 +953,13 @@ html, body, [class*="css"], .stMarkdown, .stChatInput textarea {font-family:'Int
 """
 RTL_CSS = """
 <style>
-.hero, .grid, .contact, .sec-title, .chosen, .footer, [data-testid="stChatMessage"], .pills, .cta,
+.hero, .grid, .contact, .sec-title, .chosen, .footer, .proj, [data-testid="stChatMessage"], .pills, .cta,
 [data-testid="stForm"], .stRadio, .stSlider, .stTabs [data-baseweb="tab-list"] {direction: rtl; text-align: right;}
 html, body, [class*="css"], .stMarkdown, .stChatInput textarea {font-family:'Cairo','Inter',sans-serif;}
 .stChatInput textarea, [data-testid="stForm"] input, [data-testid="stForm"] textarea {direction: rtl;}
 .card::before {transform-origin:right;}
+.proj {border-left:1px solid #8a9bd633; border-right:4px solid @ACC@;}
+.tag {margin:.15rem 0 .15rem .3rem;}
 </style>
 """
 
@@ -930,6 +967,11 @@ html, body, [class*="css"], .stMarkdown, .stChatInput textarea {font-family:'Cai
 def build_css(theme: str) -> str:
     g1, g2, g3, acc = THEMES.get(theme, THEMES["Ocean 🌊"])
     return (CSS_TEMPLATE.replace("@G1@", g1).replace("@G2@", g2).replace("@G3@", g3).replace("@ACC@", acc))
+
+
+def build_rtl_css(theme: str) -> str:
+    acc = THEMES.get(theme, THEMES["Ocean 🌊"])[3]
+    return RTL_CSS.replace("@ACC@", acc)
 
 
 def contact_html(t: dict) -> str:
@@ -1095,6 +1137,32 @@ def render_auth(t: dict):
 
 
 # ======================================================================
+# 5c) PORTFOLIO (public: visible before sign-in)
+# ======================================================================
+def _resolve_image(src: str):
+    """URL -> as is. File name -> portfolio/<name> if it exists, otherwise None (skipped)."""
+    if src.startswith(("http://", "https://")):
+        return src
+    p = PORTFOLIO_DIR / src
+    return str(p) if p.exists() else None
+
+
+def render_portfolio(t: dict, lang: str):
+    if not PROJECTS:
+        return
+    st.markdown(f'<div class="sec-title">{t["portfolio"]}</div>', unsafe_allow_html=True)
+    for p in PROJECTS:
+        title = p.get("name_ar") if lang == "ar" and p.get("name_ar") else p["name"]
+        desc = p.get("description_ar") if lang == "ar" and p.get("description_ar") else p["description"]
+        tags = "".join(f'<span class="tag">{x}</span>' for x in p.get("tags", []))
+        st.markdown(f'<div class="proj"><h4>{title}</h4><p>{desc}</p>{tags}</div>', unsafe_allow_html=True)
+        imgs = [i for i in (_resolve_image(s) for s in p.get("images", [])) if i][:3]
+        if imgs:
+            for col, img in zip(st.columns(len(imgs)), imgs):
+                col.image(img, use_container_width=True)
+
+
+# ======================================================================
 # 6) PAGE
 # ======================================================================
 st.set_page_config(page_title="InnovateX Solution Agent", page_icon="🤖", layout="centered")
@@ -1114,7 +1182,7 @@ with st.sidebar:
 
 st.markdown(build_css(st.session_state.theme), unsafe_allow_html=True)
 if lang == "ar":
-    st.markdown(RTL_CSS, unsafe_allow_html=True)
+    st.markdown(build_rtl_css(st.session_state.theme), unsafe_allow_html=True)
 
 api_key = get_api_key()
 user = st.session_state.get("user")  # None until the visitor signs in
@@ -1172,6 +1240,9 @@ cards = "".join(
 )
 st.markdown(f'<div class="sec-title">{t["services"]}</div><div class="grid">{cards}</div>',
             unsafe_allow_html=True)
+
+# ---------- Portfolio (public, outside the sign-in gate) ----------
+render_portfolio(t, lang)
 
 # ---------- Account gate, then Chat + Guide tabs ----------
 if not user:
