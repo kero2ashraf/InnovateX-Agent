@@ -44,10 +44,12 @@ MODELS = [m.strip() for m in os.environ.get("OPENROUTER_MODELS", "").split(",") 
     "openai/gpt-oss-120b:free",
     "moonshotai/kimi-k2.6:free",
     "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "qwen/qwen3-next-80b-a3b-instruct:free",
     "openrouter/free",  # router: picks any available free model that supports tool calling
 ]
 
-MODEL_ATTEMPTS = 1       # tries per model (we move to the next model instead of waiting)
+MODEL_ATTEMPTS = 2       # tries per model (we move to the next model instead of waiting)
 REQUEST_TIMEOUT = 25     # seconds before a try is abandoned
 MAX_HISTORY = 10         # messages sent to the model on each turn
 MAX_TOKENS = 1000        # cap on reply length (keeps answers fast)
@@ -431,6 +433,7 @@ def _tool_schema(fn):
         "parameters": {"type": "object", "properties": props, "required": required}}}
 
 
+WRITE_TOOLS = {"create_project_proposal", "book_consultation", "save_lead"}
 TOOL_FUNCS = {f.__name__: f for f in TOOLS}
 TOOL_SCHEMAS = [_tool_schema(f) for f in TOOLS]
 
@@ -447,11 +450,13 @@ class ChatSession:
         self.api_key = api_key
         self.history = [{"role": m["role"], "content": m["content"]} for m in history][-MAX_HISTORY:]
 
-    def _run_stream(self, model: str, msgs: list, state: dict):
+    def _run_stream(self, model: str, msgs: list, state: dict, lite: bool = False):
         """Yield text chunks. Handles tool calls between streamed rounds."""
         for _ in range(MAX_TOOL_ROUNDS):
             payload = {"model": model, "messages": msgs, "tools": TOOL_SCHEMAS, "temperature": 0.5,
-                       "stream": True, "max_tokens": MAX_TOKENS, "reasoning": {"effort": "low"}}
+                       "stream": True, "max_tokens": MAX_TOKENS}
+            if not lite:  # 2nd try per model drops the optional reasoning field (some models reject it)
+                payload["reasoning"] = {"effort": "low"}
             text, calls = "", {}
             for chunk in post_stream(self.api_key, payload):
                 if not chunk.get("choices"):
@@ -482,7 +487,8 @@ class ChatSession:
                  "function": {"name": c["name"], "arguments": c["args"] or "{}"}}
                 for i, c in calls.items()]})
             for i, c in calls.items():
-                state["tools_ran"] = True
+                if c["name"] in WRITE_TOOLS:   # only actions that save something block a retry
+                    state["tools_ran"] = True
                 try:
                     result = TOOL_FUNCS[c["name"]](**json.loads(c["args"] or "{}"))
                 except Exception as e:
@@ -503,21 +509,25 @@ class ChatSession:
         last_err = None
         for model in MODELS:
             for _attempt in range(MODEL_ATTEMPTS):
+                lite = _attempt > 0
                 state = {"text_shown": False, "tools_ran": False}
                 full = ""
                 try:
-                    for piece in self._run_stream(model, list(base), state):
+                    for piece in self._run_stream(model, list(base), state, lite):
                         full += piece
                         yield piece
                     self._remember(prompt, full)
                     return
                 except Exception as e:
                     last_err = e
+                    print(f"[model {model} try {_attempt + 1}] {str(e)[:200]}", file=sys.stderr)
                     if full:  # partial answer already shown: keep it, don't restart
                         self._remember(prompt, full)
                         return
                     if state["tools_ran"] or "401" in str(e):
                         raise  # an action already happened, or the key is bad: do not retry
+                    if "HTTP 404" in str(e) or "HTTP 400" in str(e):
+                        break  # model gone / rejects the request: go straight to the next model
                     time.sleep(1)
         raise last_err
 
@@ -892,6 +902,16 @@ html, body, [class*="css"], .stMarkdown, .stChatInput textarea {font-family:'Int
 .sec-title {position:relative; padding-inline-start:.8rem;}
 .sec-title::before {content:""; position:absolute; inset-inline-start:0; top:.15em; bottom:.15em; width:4px; border-radius:4px;
   background: linear-gradient(180deg,@ACC@,@G3@);}
+.topnav {position:sticky; top:2.8rem; z-index:50; display:flex; gap:.5rem; flex-wrap:wrap; justify-content:center; margin:.2rem 0 1.2rem; padding:.45rem; border-radius:999px; backdrop-filter: blur(10px); background:#8a9bd61a; border:1px solid #8a9bd633;}
+.topnav a {padding:.3rem .95rem; border-radius:999px; font-weight:700; font-size:.9rem; text-decoration:none; color:inherit; transition:.2s;}
+.topnav a:hover {background:@ACC@33; color:@ACC@;}
+html {scroll-behavior:smooth;}
+.sec-title {margin-top:2.4rem; font-size:1.35rem; scroll-margin-top:5.5rem;}
+.kbd-hint {font-size:.82rem; opacity:.75; margin:.1rem 0 .8rem; padding:.45rem .8rem; border-radius:10px; border:1px dashed #8a9bd666; display:inline-block;}
+.st-key-portfolio details {scroll-margin-top:4.2rem;}
+.st-key-portfolio {display:flex; flex-direction:column; gap:.6rem;}
+.st-key-portfolio [data-testid="stExpander"][open], .st-key-portfolio details[open] {border-color:@ACC@aa;}
+.st-key-portfolio [data-testid="stTabs"] [role="tab"] {min-width:2.4rem; font-weight:700;}
 .pf-desc {font-size:.95rem; line-height:1.6; opacity:.9; margin:.2rem 0 .8rem;}
 [data-testid="stExpander"] {border-radius:16px; border:1px solid #8a9bd633; background: linear-gradient(160deg,#ffffff10,#ffffff04);
   margin-bottom:.6rem; overflow:hidden; transition: transform .2s ease, border-color .2s ease, box-shadow .2s ease;}
@@ -1068,26 +1088,84 @@ def _pf_image(col, f, caption=None):
         col.image(f, use_container_width=True, caption=caption)   # older Streamlit
 
 
+PF_HINT = {
+    "en": "⌨️ Keyboard: ← → flip images · ↑ ↓ next / previous project · Esc close · P jump to portfolio",
+    "ar": "⌨️ الكيبورد: ← → للتنقل بين الصور · ↑ ↓ للمشروع التالي / السابق · Esc للإغلاق · P للذهاب للأعمال",
+}
+
+# Small script injected into the page: keyboard navigation for the portfolio.
+PF_KEYS_JS = """
+<script>
+(function () {
+  var P = window.parent, D = P.document;
+  if (P.__pfKeys) D.removeEventListener('keydown', P.__pfKeys, true);
+  function items() { var r = D.querySelector('.st-key-portfolio'); return r ? Array.prototype.slice.call(r.querySelectorAll('details')) : []; }
+  function isOpen(d) { return d.open; }
+  function toggle(d, want) { if (d.open !== want) { var s = d.querySelector('summary'); if (s) s.click(); } }
+  function show(d) { setTimeout(function () { d.scrollIntoView({behavior: 'smooth', block: 'start'}); }, 60); }
+  function tabs(d) { return Array.prototype.slice.call(d.querySelectorAll('[role="tab"]')); }
+  function go(d, step) {
+    var t = tabs(d); if (t.length < 2) return;
+    var i = t.findIndex(function (x) { return x.getAttribute('aria-selected') === 'true'; });
+    if (i < 0) i = 0;
+    var n = (i + step + t.length) % t.length; t[n].click();
+  }
+  function openIdx(list, i) {
+    list.forEach(function (d, k) { toggle(d, k === i); });
+    show(list[i]);
+  }
+  P.__pfKeys = function (e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    var a = D.activeElement, tag = a ? a.tagName : '';
+    if ((tag === 'INPUT' && !/^(radio|checkbox|button)$/.test(a.type)) || tag === 'TEXTAREA' || tag === 'SELECT' || (a && a.isContentEditable)) return;
+    var list = items(); if (!list.length) return;
+    var cur = list.findIndex(isOpen), k = e.key, rtl = D.documentElement.dir === 'rtl' || !!D.querySelector('[dir="rtl"]');
+    var handled = false;
+    if (k === 'p' || k === 'P') { openIdx(list, cur < 0 ? 0 : cur); handled = true; }
+    else if (cur >= 0 && (k === 'ArrowRight' || k === 'ArrowLeft')) {
+      var fwd = (k === 'ArrowRight') !== rtl; go(list[cur], fwd ? 1 : -1); handled = true;
+    }
+    else if (cur >= 0 && k === 'ArrowDown') { openIdx(list, Math.min(cur + 1, list.length - 1)); handled = true; }
+    else if (cur >= 0 && k === 'ArrowUp') { openIdx(list, Math.max(cur - 1, 0)); handled = true; }
+    else if (cur >= 0 && k === 'Escape') { toggle(list[cur], false); handled = true; }
+    if (handled) { e.preventDefault(); e.stopPropagation(); }
+  };
+  D.addEventListener('keydown', P.__pfKeys, true);
+})();
+</script>
+"""
+
+
 def render_portfolio(lang: str):
-    """Portfolio section: click a project to open its description and images."""
+    """Portfolio section: click a project (or use the keyboard) to open its description and images."""
     txt = PF_TEXT[lang]
-    st.markdown(f'<div class="sec-title">{txt["title"]}</div>', unsafe_allow_html=True)
+    st.markdown(f'<div id="portfolio" class="sec-title">{txt["title"]}</div>', unsafe_allow_html=True)
     st.caption(txt["note"])
-    for p in PORTFOLIO:
-        label = f'{p["name"]}  ·  {p["tag"][lang]}'
-        try:
-            box = st.expander(label, expanded=False, icon=p["icon"])
-        except TypeError:                      # older Streamlit has no icon argument
-            box = st.expander(f'{p["icon"]} {label}', expanded=False)
-        with box:
-            st.markdown(f'<div class="pf-desc">{p["desc"][lang]}</div>', unsafe_allow_html=True)
-            imgs = [im for im in (_pf_load(f'{p["img"]}_{i}') for i in range(1, p.get("n", 2) + 1)) if im is not None]
-            if len(imgs) == 1:
-                _pf_image(st, imgs[0])
-            elif imgs:
-                for tab, f in zip(st.tabs([str(i) for i in range(1, len(imgs) + 1)]), imgs):
-                    with tab:
-                        _pf_image(st, f)
+    st.markdown(f'<div class="kbd-hint">{PF_HINT[lang]}</div>', unsafe_allow_html=True)
+    with st.container(key="portfolio"):
+        for p in PORTFOLIO:
+            label = f'{p["name"]}  ·  {p["tag"][lang]}'
+            try:
+                box = st.expander(label, expanded=False, icon=p["icon"])
+            except TypeError:                      # older Streamlit has no icon argument
+                box = st.expander(f'{p["icon"]} {label}', expanded=False)
+            with box:
+                st.markdown(f'<div class="pf-desc">{p["desc"][lang]}</div>', unsafe_allow_html=True)
+                imgs = [im for im in (_pf_load(f'{p["img"]}_{i}') for i in range(1, p.get("n", 2) + 1)) if im is not None]
+                if len(imgs) == 1:
+                    _pf_image(st, imgs[0])
+                elif imgs:
+                    for tab, f in zip(st.tabs([str(i) for i in range(1, len(imgs) + 1)]), imgs):
+                        with tab:
+                            _pf_image(st, f)
+    try:
+        if hasattr(st, "iframe"):                  # newer Streamlit
+            st.iframe(PF_KEYS_JS, height=1)
+        else:
+            import streamlit.components.v1 as components
+            components.html(PF_KEYS_JS, height=0)
+    except Exception as e:                         # keyboard keys are optional; never break the page
+        print(f"[keys] {e}", file=sys.stderr)
 
 
 # ======================================================================
@@ -1246,7 +1324,7 @@ def render_auth(t: dict):
 # ======================================================================
 # 6) PAGE
 # ======================================================================
-st.set_page_config(page_title="InnovateX Solution Agent", page_icon="🤖", layout="centered")
+st.set_page_config(page_title="InnovateX Solution Agent", page_icon="🤖", layout="centered", initial_sidebar_state="collapsed")
 
 st.session_state.setdefault("lang", "en")
 st.session_state.setdefault("theme", "Ocean 🌊")
@@ -1298,6 +1376,12 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# ---------- Section menu ----------
+NAV = {"en": [("services", "Services"), ("portfolio", "Portfolio"), ("assistant", "Assistant"), ("contact", "Contact")],
+       "ar": [("services", "خدماتنا"), ("portfolio", "أعمالنا"), ("assistant", "المساعد"), ("contact", "تواصل")]}
+st.markdown('<div class="topnav">' + "".join(f'<a href="#{i}">{n}</a>' for i, n in NAV[lang]) + '</div>',
+            unsafe_allow_html=True)
+
 # ---------- Contact cards (email + both phone numbers) ----------
 st.markdown(contact_html(t), unsafe_allow_html=True)
 
@@ -1308,7 +1392,7 @@ cards = "".join(
     f'<p>{v["description_ar"] if lang == "ar" else v["description"]}</p></div>'
     for k, v in SERVICES.items()
 )
-st.markdown(f'<div class="sec-title">{t["services"]}</div><div class="grid">{cards}</div>',
+st.markdown(f'<div id="services" class="sec-title">{t["services"]}</div><div class="grid">{cards}</div>',
             unsafe_allow_html=True)
 
 # ---------- Portfolio ----------
@@ -1316,6 +1400,8 @@ render_portfolio(lang)
 
 # ---------- Account gate, then Chat + Guide tabs ----------
 if True:
+    st.markdown('<div id="assistant" class="sec-title">' + ("Ask our assistant" if lang == "en" else "اسأل المساعد") + '</div>',
+                unsafe_allow_html=True)
     tab_chat, tab_guide = st.tabs([t["guide"]["tab_chat"], t["guide"]["tab_guide"]])
 
     with tab_guide:
@@ -1374,8 +1460,10 @@ if True:
                                 except Exception as e:
                                     print(f"[chat error] {e}", file=sys.stderr)  # details stay in the server logs only
                                     st.warning(t["busy"] if _is_busy(e) else t["err_generic"])
+                                    st.markdown(CONTACT_MD)   # always leave the visitor a way to reach the team
                                     st.session_state.pop("chat", None)  # rebuilt cleanly from saved history next time
 
+st.markdown('<div id="contact"></div>', unsafe_allow_html=True)
 st.markdown(contact_html(t), unsafe_allow_html=True)
 st.markdown(f'<div class="footer">{t["footer"]}</div>', unsafe_allow_html=True)
 
